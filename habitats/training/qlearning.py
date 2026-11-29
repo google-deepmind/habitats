@@ -132,8 +132,13 @@ class QLearningInterface(
     steps = 0
 
     for _ in range(self.config.max_steps):
+      action_groups = self._equivalent_actions(env)
       if np.random.rand() < epsilon:
-        action = _sample_action(trainable_policy.num_actions, legal_actions)
+        if action_groups is None:
+          action = _sample_action(trainable_policy.num_actions, legal_actions)
+        else:
+          # Any member stands for its group: they all lead to the same step.
+          action = int(action_groups[np.random.randint(len(action_groups))][0])
       else:
         action = int(
             trainable_policy.get_action(
@@ -156,9 +161,21 @@ class QLearningInterface(
       )
 
       td_error = target - trainable_policy.q_table[state, action]
-      trainable_policy.q_table[state, action] += (
-          self.config.learning_rate * td_error
-      )
+      if action_groups is None:
+        trainable_policy.q_table[state, action] += (
+            self.config.learning_rate * td_error
+        )
+      else:
+        # Every action equivalent to the one taken observed this transition.
+        shared_actions = next(
+            group for group in action_groups if action in group
+        )
+        shared_td_errors = (
+            target - trainable_policy.q_table[state, shared_actions]
+        )
+        trainable_policy.q_table[state, shared_actions] += (
+            self.config.learning_rate * shared_td_errors
+        )
 
       state = next_state
       legal_actions = next_legal_actions
@@ -195,6 +212,30 @@ class QLearningInterface(
     if not legal_actions.any():
       return None
     return legal_actions
+
+  def _equivalent_actions(
+      self, env: dm_env.Environment
+  ) -> list[np.ndarray] | None:
+    """Returns the actions of `env` grouped by equivalence, or None.
+
+    Environments whose actions select a sub-policy report, through an
+    `equivalent_actions()` method, which actions lead to the same step in their
+    current state. Those that do not define it have no equivalent actions.
+
+    Args:
+      env: The environment about to be stepped.
+
+    Returns:
+      Arrays of action indices that partition the actions of `env`, one array
+      per group of equivalent actions, if sharing is enabled and `env` reports
+      equivalent actions; None otherwise.
+    """
+    if not self.config.share_equivalent_sub_policies:
+      return None
+    equivalent_actions_fn = getattr(env, "equivalent_actions", None)
+    if equivalent_actions_fn is None:
+      return None
+    return equivalent_actions_fn()
 
   def _should_log(self, episode: int) -> bool:
     """Returns whether metrics should be logged for `episode`."""

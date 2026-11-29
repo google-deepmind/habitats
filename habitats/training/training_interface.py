@@ -159,6 +159,12 @@ class TrainingInterfaceConfig:
   # legal, during both training and evaluation. Environments that do not report
   # legal actions are unaffected.
   mask_illegal_actions: bool = True
+  # Whether Q-learning on a meta-policy treats the sub-policies that pick the
+  # same primitive action in a state as one choice in that state: exploration
+  # draws uniformly among the distinct primitive actions on offer, and the
+  # value update applies to every sub-policy that picks the action taken.
+  # Policies without sub-policies are unaffected.
+  share_equivalent_sub_policies: bool = False
   num_actors: int = 1
   init_noise_std: float = 1.0
   reward_scaling: float = 1.0
