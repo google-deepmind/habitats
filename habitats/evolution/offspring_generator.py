@@ -128,31 +128,18 @@ class OffspringGenerator(abc.ABC):
     """Returns unique forbidden reward codes from the last `n` generations."""
     if n <= 0:
       return []
-    forbidden_codes: set[str] = set()
+    forbidden_codes: dict[str, None] = {}
     for gen in prev_gens[-n:]:
       for agent in gen.agents.values():
-        forbidden_codes.add(agent.reward_code)
-    return list(forbidden_codes)
-
-  def _last_n_generations_agents(
-      self,
-      prev_gens: Sequence[types.GenerationData],
-      n: int,
-  ) -> dict[str, types.AgentData]:
-    """Returns a mapping of agent ID to AgentData from the last `n` generations."""
-    if n <= 0:
-      return dict(prev_gens[-1].agents) if prev_gens else {}
-    available_agents: dict[str, types.AgentData] = {}
-    for gen in prev_gens[-n:]:
-      available_agents.update(gen.agents)
-    return available_agents
+        forbidden_codes[agent.reward_code] = None
+    return list(forbidden_codes.keys())
 
   def _sanitize_plans(
       self,
       plans: Sequence[OffspringPlan],
       available_agents: Mapping[str, types.AgentData],
   ) -> list[OffspringPlan]:
-    """Removes unknown or hallucinated parent IDs from `plans`."""
+    """Removes unavailable or hallucinated parent IDs from `plans`."""
     sanitized_plans: list[OffspringPlan] = []
     for plan in plans:
       valid_parent_ids = [
@@ -160,7 +147,7 @@ class OffspringGenerator(abc.ABC):
       ]
       if len(valid_parent_ids) != len(plan.parent_ids):
         logging.warning(
-            "Dropping unknown parent IDs from plan %s (valid: %s).",
+            "Dropping unavailable parent IDs from plan %s (valid: %s).",
             plan.parent_ids,
             valid_parent_ids,
         )
@@ -408,9 +395,13 @@ class PlannedMutationGenerator(OffspringGenerator):
     forbidden_codes = self._last_n_generations_reward_codes(
         prev_gens, self.past_generations_to_look_at
     )
-    available_agents = self._last_n_generations_agents(
-        prev_gens, self.past_generations_to_look_at
-    )
+    # Only survivors from the most recent generation are eligible parents.
+    last_gen = prev_gens[-1]
+    available_agents = {
+        pid: last_gen.agents[pid]
+        for pid in last_gen.selected_agents
+        if pid in last_gen.agents
+    }
     plans = self._sanitize_plans(plans, available_agents)
 
     # Generate reward functions for agents with no parents.
