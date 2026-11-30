@@ -763,7 +763,7 @@ class PPOInterface(training_interface.TrainingInterface[neural.MLPPolicy]):
       is_random_policy: bool = False,
   ) -> training_interface.EvaluationOutput:
     """Evaluates the policy."""
-    env = env_factory(self.config.seed, self.config.playground)
+    env = env_factory(self.config.eval_seed, self.config.playground)
     total_rewards = []
     total_lengths = []
     action_spec = env.action_spec()

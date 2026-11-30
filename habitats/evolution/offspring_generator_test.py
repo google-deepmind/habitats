@@ -285,7 +285,7 @@ class OffspringGeneratorTest(absltest.TestCase):
     self.assertIn("def compute_reward():\n  return 1.0", mutate_prompt)
 
   @mock.patch.object(llm_client, "get_backend", autospec=True)
-  def test_planned_mutation_generator_sanitizes_older_and_unknown_parents(
+  def test_planned_mutation_generator_sanitizes_non_survivor_and_unknown_parents(
       self, mock_get_backend
   ):
     planner_llm = mock.MagicMock()
@@ -308,12 +308,20 @@ class OffspringGeneratorTest(absltest.TestCase):
         text=json.dumps({
             "offspring_plans": [
                 {
-                    "parent_ids": ["agent_from_gen0", "hallucinated_agent"],
-                    "reasoning": "Use gen0 agent and drop hallucinated ID",
+                    "parent_ids": [
+                        "survivor_gen1",
+                        "non_survivor_gen1",
+                        "agent_from_gen0",
+                        "hallucinated_agent",
+                    ],
+                    "reasoning": (
+                        "Keep current survivor and drop non-survivor, older,"
+                        " and hallucinated IDs"
+                    ),
                     "mutation_hint": "Keep balance",
                 },
                 {
-                    "parent_ids": ["completely_unknown_agent"],
+                    "parent_ids": ["agent_from_gen0", "non_survivor_gen1"],
                     "reasoning": "Falls back to parentless generation",
                     "mutation_hint": "Fresh exploration",
                 },
@@ -331,7 +339,12 @@ class OffspringGeneratorTest(absltest.TestCase):
         0, {"agent_from_gen0": "code_gen0"}, ["agent_from_gen0"]
     )
     gen1 = _make_generation(
-        1, {"agent_from_gen1": "code_gen1"}, ["agent_from_gen1"]
+        1,
+        {
+            "survivor_gen1": "code_survivor_gen1",
+            "non_survivor_gen1": "code_non_survivor_gen1",
+        },
+        ["survivor_gen1"],
     )
 
     generator = offspring_generator.PlannedMutationGenerator(
@@ -347,13 +360,13 @@ class OffspringGeneratorTest(absltest.TestCase):
     )
 
     self.assertLen(offspring, 2)
-    # First returned agent is the one whose unknown parent was dropped to []
+    # First returned agent is the one whose ineligible parents were dropped to []
     self.assertEqual(offspring[0].parent_ids, [])
     self.assertEqual(
         offspring[0].reward_code, "def compute_reward():\n  return 10.0"
     )
-    # Second returned agent kept the valid parent from gen0
-    self.assertEqual(offspring[1].parent_ids, ["agent_from_gen0"])
+    # Second returned agent kept only the current-generation survivor
+    self.assertEqual(offspring[1].parent_ids, ["survivor_gen1"])
     self.assertEqual(
         offspring[1].reward_code, "def compute_reward():\n  return 20.0"
     )
@@ -388,8 +401,7 @@ class OffspringGeneratorTest(absltest.TestCase):
     forbidden = generator._last_n_generations_reward_codes(
         [gen0, gen1, gen2], 3
     )
-    self.assertLen(forbidden, 4)
-    self.assertCountEqual(forbidden, ["code_0", "code_1", "code_2", "code_3"])
+    self.assertEqual(forbidden, ["code_0", "code_1", "code_2", "code_3"])
 
   @mock.patch.object(llm_client, "get_backend", autospec=True)
   def test_planned_mutation_generator_empty_plan_requests_stop(
