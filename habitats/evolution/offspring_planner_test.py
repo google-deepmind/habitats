@@ -106,7 +106,9 @@ class OffspringPlannerTest(absltest.TestCase):
     llm_input = mock_llm.generate.call_args.kwargs["llm_input"]
     self.assertEqual(llm_input.model, "fake_model")
     self.assertEqual(llm_input.response_mime_type, "application/json")
-    self.assertIn("Generalization Score: 0.7500", llm_input.prompt)
+    self.assertIn("Self-Fitness: 1.00", llm_input.prompt)
+    self.assertNotIn("Self-Fitness: 1.000", llm_input.prompt)
+    self.assertIn("strict maximum ceiling", llm_input.prompt)
 
   @mock.patch.object(llm_client, "get_backend", autospec=True)
   def test_plan_generation_invalid_json_raises_error(self, mock_get_backend):
@@ -259,16 +261,28 @@ class OffspringPlannerTest(absltest.TestCase):
     prompt = mock_llm.generate.call_args.kwargs["llm_input"].prompt
     self.assertEqual(prompt.count("return 1.0"), 1)
     self.assertEqual(prompt.count("return 2.0"), 1)
+    # Generation 0 has a single policy, so its column is constant and
+    # normalizes to 0.
     self.assertIn(
-        "agent_0 (Survivor, Generalization Score: 1.0000): return 1.0\n",
+        "agent_0 (Survivor, Self-Fitness: 0.00): return 1.0\n",
         prompt,
     )
     self.assertIn(
-        "agent_0 (Survivor, Generalization Score: 0.5000)\n",
+        "agent_0 (Survivor, Self-Fitness: 1.00)\n",
         prompt,
     )
     self.assertIn(
-        "agent_1 (Survivor, Generalization Score: 0.5000): return 2.0\n",
+        "agent_1 (Survivor, Self-Fitness: 1.00): return 2.0\n",
+        prompt,
+    )
+    self.assertIn(
+        "Generation 0: Specialist Quality: 1.00, Behavioral Diversity:"
+        " 0.00, Survivors: 1/1",
+        prompt,
+    )
+    self.assertIn(
+        "Generation 1: Specialist Quality: 1.00, Behavioral Diversity:"
+        " 1.00, Survivors: 2/2",
         prompt,
     )
 

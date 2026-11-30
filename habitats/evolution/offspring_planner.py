@@ -25,6 +25,12 @@ from habitats.lib import llm_parser
 from habitats.lib import metrics
 from habitats.lib import prompt_loader
 
+# Decimal places of the scores in the planner prompt. Evaluation noise mostly
+# lives in the later decimals; hiding it keeps the prompt, and hence the plan,
+# from changing when the population did not meaningfully change.
+_PROMPT_PRECISION = 2
+
+
 @dataclasses.dataclass
 class OffspringPlan:
   parent_ids: list[str]
@@ -77,7 +83,10 @@ class OffspringPlanner:
     offspring_limit = ""
     if max_new_offspring_count is not None:
       offspring_limit = (
-          f" It must include at most {max_new_offspring_count} new offsprings."
+          f" It must include at most {max_new_offspring_count} new offsprings"
+          " (this is a strict maximum ceiling, NOT a target quota to fill;"
+          " actively choose the number of offspring from 0 up to"
+          f" {max_new_offspring_count} based on the current population state)."
       )
 
     prompt = self.planner_up.format(
@@ -104,10 +113,28 @@ class OffspringPlanner:
       prev_gens: Sequence[types.GenerationData],
   ) -> str:
     """Generates a health report for the previous generations."""
+    generations_to_look_at = min(
+        len(prev_gens), self.past_generations_to_look_at
+    )
+    gens = prev_gens[-generations_to_look_at:]
+    p = _PROMPT_PRECISION
+    trend_lines = [
+        (
+            f"Generation {gen.generation}: "
+            f"Specialist Quality: {gen.specialist_quality:.{p}f}, "
+            f"Behavioral Diversity: {gen.behavioral_diversity:.{p}f}, "
+            f"Survivors: {len(gen.selected_agents)}/{len(gen.agents)}"
+        )
+        for gen in gens
+    ]
     last_gen = prev_gens[-1]
     return (
-        f"Specialist Quality: {last_gen.specialist_quality:.4f}\n"
-        f"Behavioral Diversity: {last_gen.behavioral_diversity:.4f}"
+        "Generation Trend:\n"
+        + "\n".join(trend_lines)
+        + "\n\n"
+        + f"Specialist Quality: {last_gen.specialist_quality:.{p}f}\n"
+        + f"Behavioral Diversity: {last_gen.behavioral_diversity:.{p}f}\n"
+        + f"Survivors: {len(last_gen.selected_agents)}/{len(last_gen.agents)}"
     )
 
   def _generation_report(
@@ -121,23 +148,26 @@ class OffspringPlanner:
     gens = prev_gens[-generations_to_look_at:]
     generation_report = ""
     seen_agents: set[str] = set()
-    for i, gen in enumerate(gens):
-      # We put generation 0 first, then generation 1, etc, because we don't want
-      # the planner to be aware that there were generations before generation 0.
-      generation_report += f"Generation {i}:\n"
-      for aid, agent in gen.agents.items():
+    for gen in gens:
+      generation_report += f"Generation {gen.generation}:\n"
+      norm_grid, _ = metrics.normalize_by_columns(
+          gen.fitness_grid, gen.random_fitness
+      )
+      for idx, (aid, agent) in enumerate(gen.agents.items()):
         selected = (
             "Survivor" if aid in gen.selected_agents else "Non-survivor"
         )
-        score = gen.generalization_scores.get(aid, agent.generalization_score)
-        generalization = f"Generalization Score: {score:.4f}"
+        self_fitness = (
+            float(norm_grid[idx, idx]) if idx < len(norm_grid) else 0.0
+        )
+        stats = f"Self-Fitness: {self_fitness:.{_PROMPT_PRECISION}f}"
         if aid not in seen_agents:
           generation_report += (
-              f"{aid} ({selected}, {generalization}): {agent.reward_code}\n"
+              f"{aid} ({selected}, {stats}): {agent.reward_code}\n"
           )
           seen_agents.add(aid)
         else:
-          generation_report += f"{aid} ({selected}, {generalization})\n"
+          generation_report += f"{aid} ({selected}, {stats})\n"
     generation_report += "\n"
     return generation_report
 
@@ -152,6 +182,7 @@ class OffspringPlanner:
         agent_ids=agent_ids,
         fitness_grid=last_gen.fitness_grid,
         random_fitness=last_gen.random_fitness,
+        precision=_PROMPT_PRECISION,
     )
 
   def _parse_response(self, text: str) -> list[OffspringPlan]:
