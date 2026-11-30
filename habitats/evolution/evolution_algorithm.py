@@ -210,6 +210,7 @@ class EvolutionAlgorithm:
             agent_ids=agent_ids,
             norm_fitness_grid=norm_fitness_grid,
             norm_random_fitness=norm_random_fitness,
+            tolerance=self.config.survivor_tolerance,
         )
 
         generalization_scores = {
@@ -378,6 +379,12 @@ class EvolutionAlgorithm:
     if can_add_offspring and not offspring:
       logging.info("Offspring generator returned 0 offspring; requesting stop.")
       self._stop_requested = True
+    if self._stop_requested and not self.config.allow_early_stop:
+      logging.info(
+          "Ignoring the request to stop: early stopping is disabled. The next"
+          " generation keeps the survivors without new offspring."
+      )
+      self._stop_requested = False
     for agent in offspring:
       agent_id = self.generate_agent_id()
       next_agents[agent_id] = dataclasses.replace(agent, id=agent_id)
@@ -471,6 +478,7 @@ def select_survivors(
     agent_ids: Sequence[str],
     norm_fitness_grid: np.ndarray,
     norm_random_fitness: np.ndarray,
+    tolerance: float = 0.0,
 ) -> list[str]:
   """Selects surviving specialist agents from the column-normalized fitness grid.
 
@@ -478,13 +486,17 @@ def select_survivors(
   column `i` and strictly outperforms the random baseline on reward `i`. Ties
   on column `i` are broken in favor of earlier (incumbent) agents (`k < i`) so
   that a redundant clone offspring cannot mutually annihilate its parent, while
-  still rejecting duplicate later agents. If no agent qualifies, falls back to
-  the single agent with the highest margin over random.
+  still rejecting duplicate later agents. Scores within `tolerance` of each
+  other count as ties, so agent `i` must beat earlier agents and the random
+  baseline by more than `tolerance`, and later agents must beat it by more than
+  `tolerance` to eliminate it. If no agent qualifies, falls back to the single
+  agent with the highest margin over random.
 
   Args:
     agent_ids: Ordered sequence of agent IDs corresponding to grid rows/columns.
     norm_fitness_grid: Column-normalized fitness matrix of shape (N, N).
     norm_random_fitness: Column-normalized random policy fitness of shape (N,).
+    tolerance: Non-negative margin within which normalized scores are ties.
 
   Returns:
     List of surviving agent IDs.
@@ -498,14 +510,14 @@ def select_survivors(
 
     is_best = True
     for k in range(len(agent_ids)):
-      if k < i and norm_fitness_grid[k][i] >= self_fitness:
+      if k < i and norm_fitness_grid[k][i] >= self_fitness - tolerance:
         is_best = False
         break
-      if k > i and norm_fitness_grid[k][i] > self_fitness:
+      if k > i and norm_fitness_grid[k][i] > self_fitness + tolerance:
         is_best = False
         break
 
-    beats_random = self_fitness > norm_random_fitness[i]
+    beats_random = self_fitness > norm_random_fitness[i] + tolerance
 
     if is_best and beats_random:
       selected_ids.append(agent_id)
