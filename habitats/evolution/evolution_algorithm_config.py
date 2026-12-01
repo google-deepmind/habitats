@@ -16,13 +16,18 @@
 """Configuration for the evolution algorithm."""
 
 import dataclasses
+import enum
 import json
 from typing import Any
 
+import dacite
 from habitats.config import training
 from habitats.evolution import offspring_generator as og
 from habitats.evolution import population_initializer as population_initializer_lib
+from habitats.evolution import types
 from habitats.lib import llm_client
+
+_DACITE_CONFIG = dacite.Config(cast=[enum.Enum, tuple, float], strict=True)
 
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
@@ -38,14 +43,26 @@ class EvolutionAlgorithmConfig:
   max_workers: int = 10
   max_population_size: int | None = None
 
-  # Strategy used to create the rewards of the initial population.
+  # Strategy used to create the objectives of the initial population.
   population_initializer: (
       population_initializer_lib.PopulationInitializerName
   ) = population_initializer_lib.PopulationInitializerName.SAME_REWARD
+  # Optional specialized pure-data config for `population_initializer`. When
+  # None, `EvolutionAlgorithm` constructs the base `PopulationInitializerConfig`
+  # from top-level fields.
+  population_initializer_config: (
+      population_initializer_lib.PopulationInitializerConfig | None
+  ) = None
 
   offspring_generator: og.OffspringGeneratorName = (
       og.OffspringGeneratorName.PLANNED_MUTATION
   )
+  # Optional specialized pure-data config for `offspring_generator`. When None,
+  # `EvolutionAlgorithm` constructs the base `OffspringGeneratorConfig` from
+  # top-level fields.
+  offspring_generator_config: og.OffspringGeneratorConfig | None = None
+
+  objective_kind: types.ObjectiveKind = types.ObjectiveKind.REWARD_CODE
 
   # Number of past generations to consider when generating new offspring.
   past_generations_to_look_at: int = 4
@@ -58,6 +75,18 @@ class EvolutionAlgorithmConfig:
 
   # Gemini model used by the mutator and offspring planner.
   llm_model: str = "gemini-4-hydrogen"
+
+  def validate(self) -> None:
+    """Validates compatibility of `objective_kind` and configs with strategies."""
+    init_cls = population_initializer_lib.get(self.population_initializer)
+    init_cls.validate_objective(self.objective_kind)
+    if self.population_initializer_config is not None:
+      init_cls.validate_config(self.population_initializer_config)
+
+    og_cls = og.get(self.offspring_generator)
+    og_cls.validate_objective(self.objective_kind)
+    if self.offspring_generator_config is not None:
+      og_cls.validate_config(self.offspring_generator_config)
 
   @classmethod
   def from_dict(cls, data: dict[str, Any]) -> "EvolutionAlgorithmConfig":
@@ -76,6 +105,32 @@ class EvolutionAlgorithmConfig:
           population_initializer_lib.PopulationInitializerName(
               data_copy["population_initializer"]
           )
+      )
+    if isinstance(data_copy.get("objective_kind"), str):
+      data_copy["objective_kind"] = types.ObjectiveKind(
+          data_copy["objective_kind"]
+      )
+    if isinstance(data_copy.get("population_initializer_config"), dict):
+      init_name = data_copy.get(
+          "population_initializer",
+          population_initializer_lib.PopulationInitializerName.SAME_REWARD,
+      )
+      init_cls = population_initializer_lib.get(init_name)
+      data_copy["population_initializer_config"] = dacite.from_dict(
+          data_class=init_cls.CONFIG_CLS,
+          data=data_copy["population_initializer_config"],
+          config=_DACITE_CONFIG,
+      )
+    if isinstance(data_copy.get("offspring_generator_config"), dict):
+      og_name = data_copy.get(
+          "offspring_generator",
+          og.OffspringGeneratorName.PLANNED_MUTATION,
+      )
+      og_cls = og.get(og_name)
+      data_copy["offspring_generator_config"] = dacite.from_dict(
+          data_class=og_cls.CONFIG_CLS,
+          data=data_copy["offspring_generator_config"],
+          config=_DACITE_CONFIG,
       )
     return cls(**data_copy)
 

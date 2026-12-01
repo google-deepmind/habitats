@@ -31,10 +31,10 @@ from habitats.training import training_pool as training_pool_lib
 import numpy as np
 
 
-def _agent(agent_id: str) -> types.AgentData:
+def _agent(agent_id: str, code: str = "") -> types.AgentData:
   return types.AgentData(
       id=agent_id,
-      reward_code="",
+      objective=types.RewardCodeObjective(code=code),
       generation=0,
       generalization_score=0.0,
       training_statistics=training_interface.TrainingStatistics.empty(),
@@ -248,10 +248,8 @@ class EvolvePopulationTest(absltest.TestCase):
           training_pool=pool,
       )
 
-    survivor = dataclasses.replace(_agent("agent_0"), reward_code="return 1.0")
-    non_survivor = dataclasses.replace(
-        _agent("agent_1"), reward_code="return 0.0"
-    )
+    survivor = _agent("agent_0", code="return 1.0")
+    non_survivor = _agent("agent_1", code="return 0.0")
     gen0 = types.GenerationData(
         generation=0,
         fitness_grid=[[1.0, 0.0], [0.0, 0.5]],
@@ -266,8 +264,7 @@ class EvolvePopulationTest(absltest.TestCase):
     algo._next_agent_id = 2
 
     new_offspring = dataclasses.replace(
-        _agent(""),
-        reward_code="return 2.0",
+        _agent("", code="return 2.0"),
         generation=1,
         parent_ids=["agent_0"],
     )
@@ -283,10 +280,16 @@ class EvolvePopulationTest(absltest.TestCase):
     self.assertEqual(list(next_agents.keys()), ["agent_0", "agent_2"])
     self.assertEqual(next_agents["agent_0"].id, "agent_0")
     self.assertEqual(next_agents["agent_0"].generation, 1)
-    self.assertEqual(next_agents["agent_0"].reward_code, "return 1.0")
+    self.assertEqual(
+        next_agents["agent_0"].objective,
+        types.RewardCodeObjective(code="return 1.0"),
+    )
     self.assertEqual(next_agents["agent_2"].id, "agent_2")
     self.assertEqual(next_agents["agent_2"].generation, 1)
-    self.assertEqual(next_agents["agent_2"].reward_code, "return 2.0")
+    self.assertEqual(
+        next_agents["agent_2"].objective,
+        types.RewardCodeObjective(code="return 2.0"),
+    )
 
   def test_llm_call_logger_reaches_llm_config(self):
     config = evolution_algorithm_config.EvolutionAlgorithmConfig(
@@ -331,19 +334,28 @@ class EvolvePopulationTest(absltest.TestCase):
 
     self.assertIsInstance(
         algo.population_initializer,
-        population_initializer.DiverseRewardInitializer,
+        population_initializer.DiverseRewardCodeInitializer,
     )
     with mock.patch.object(
         algo.population_initializer,
         "init_population",
-        return_value=["return 1.0", "return 2.0"],
+        return_value=[
+            types.RewardCodeObjective(code="return 1.0"),
+            types.RewardCodeObjective(code="return 2.0"),
+        ],
     ) as mock_init:
       agents = algo.initialize_population()
 
     mock_init.assert_called_once_with(2)
     self.assertEqual(list(agents.keys()), ["agent_0", "agent_1"])
-    self.assertEqual(agents["agent_0"].reward_code, "return 1.0")
-    self.assertEqual(agents["agent_1"].reward_code, "return 2.0")
+    self.assertEqual(
+        agents["agent_0"].objective,
+        types.RewardCodeObjective(code="return 1.0"),
+    )
+    self.assertEqual(
+        agents["agent_1"].objective,
+        types.RewardCodeObjective(code="return 2.0"),
+    )
 
   def test_zero_offspring_requests_equilibrium_stop(self):
     config = evolution_algorithm_config.EvolutionAlgorithmConfig(
@@ -362,7 +374,7 @@ class EvolvePopulationTest(absltest.TestCase):
           training_pool=pool,
       )
 
-    survivor = dataclasses.replace(_agent("agent_0"), reward_code="return 1.0")
+    survivor = _agent("agent_0", code="return 1.0")
     gen0 = types.GenerationData(
         generation=0,
         fitness_grid=[[1.0]],
@@ -456,6 +468,15 @@ class RunTest(absltest.TestCase):
     self.assertLen(algo.generations_data, 3)
     self.assertEqual(algo.status, "completed")
     self.assertEqual(algo.current_generation, 3)
+
+
+class EvolutionAlgorithmConfigValidationTest(absltest.TestCase):
+
+  def test_default_reward_code_config_validates(self):
+    config = evolution_algorithm_config.EvolutionAlgorithmConfig(
+        training_config=training.get_config("test"),
+    )
+    config.validate()
 
 
 if __name__ == "__main__":

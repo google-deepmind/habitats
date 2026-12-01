@@ -30,7 +30,7 @@ def _make_agent(
   """Creates a test AgentData."""
   return types.AgentData(
       id=agent_id,
-      reward_code=code,
+      objective=types.RewardCodeObjective(code=code),
       generation=generation,
       generalization_score=0.0,
       training_statistics=training_interface.TrainingStatistics.empty(),
@@ -68,12 +68,14 @@ class OffspringPlannerTest(absltest.TestCase):
     )
     mock_get_backend.return_value = mock_llm
 
-    planner = offspring_planner.OffspringPlanner(
-        environment="cartpole",
-        model_name="fake_model",
-        llm_config=llm_client.LLMConfig(role="test"),
-        llm_backend="genai",
-        past_generations_to_look_at=2,
+    planner = offspring_planner.OffspringRewardCodePlanner(
+        offspring_planner.OffspringRewardCodePlannerConfig(
+            environment="cartpole",
+            model_name="fake_model",
+            llm_config=llm_client.LLMConfig(role="test"),
+            llm_backend="genai",
+            past_generations_to_look_at=2,
+        )
     )
 
     agents = {
@@ -114,10 +116,12 @@ class OffspringPlannerTest(absltest.TestCase):
     mock_llm.generate.return_value = llm_client.LLMOutput(text="invalid json")
     mock_get_backend.return_value = mock_llm
 
-    planner = offspring_planner.OffspringPlanner(
-        environment="cartpole",
-        model_name="fake_model",
-        llm_config=llm_client.LLMConfig(role="test"),
+    planner = offspring_planner.OffspringRewardCodePlanner(
+        offspring_planner.OffspringRewardCodePlannerConfig(
+            environment="cartpole",
+            model_name="fake_model",
+            llm_config=llm_client.LLMConfig(role="test"),
+        )
     )
 
     gen_data = types.GenerationData(
@@ -143,10 +147,12 @@ class OffspringPlannerTest(absltest.TestCase):
         text=json.dumps({"offspring_plans": []})
     )
     mock_get_backend.return_value = mock_llm
-    planner = offspring_planner.OffspringPlanner(
-        environment="cartpole",
-        model_name="fake_model",
-        llm_config=llm_client.LLMConfig(role="test"),
+    planner = offspring_planner.OffspringRewardCodePlanner(
+        offspring_planner.OffspringRewardCodePlannerConfig(
+            environment="cartpole",
+            model_name="fake_model",
+            llm_config=llm_client.LLMConfig(role="test"),
+        )
     )
     gen_data = types.GenerationData(
         generation=0,
@@ -174,10 +180,12 @@ class OffspringPlannerTest(absltest.TestCase):
     )
     mock_get_backend.return_value = mock_llm
 
-    planner = offspring_planner.OffspringPlanner(
-        environment="cartpole",
-        model_name="fake_model",
-        llm_config=llm_client.LLMConfig(role="test"),
+    planner = offspring_planner.OffspringRewardCodePlanner(
+        offspring_planner.OffspringRewardCodePlannerConfig(
+            environment="cartpole",
+            model_name="fake_model",
+            llm_config=llm_client.LLMConfig(role="test"),
+        )
     )
 
     agents = {
@@ -222,11 +230,13 @@ class OffspringPlannerTest(absltest.TestCase):
     )
     mock_get_backend.return_value = mock_llm
 
-    planner = offspring_planner.OffspringPlanner(
-        environment="cartpole",
-        model_name="fake_model",
-        llm_config=llm_client.LLMConfig(role="test"),
-        past_generations_to_look_at=2,
+    planner = offspring_planner.OffspringRewardCodePlanner(
+        offspring_planner.OffspringRewardCodePlannerConfig(
+            environment="cartpole",
+            model_name="fake_model",
+            llm_config=llm_client.LLMConfig(role="test"),
+            past_generations_to_look_at=2,
+        )
     )
 
     gen0 = types.GenerationData(

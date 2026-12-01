@@ -13,44 +13,100 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Gemini-based mutator for reward functions."""
+"""Objective mutator interface and Gemini reward-code mutator."""
 
+import abc
 from collections.abc import Sequence
+import dataclasses
+from typing import override
 
+from habitats.evolution import types
 from habitats.lib import llm_client
 from habitats.lib import llm_parser
 from habitats.lib import prompt_loader
 
 
-class GeminiMutator:
-  """Uses Gemini to generate and mutate reward functions."""
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class MutatorConfig:
+  """Base configuration shared by objective mutators."""
 
-  def __init__(
-      self,
-      llm_config: llm_client.LLMConfig,
-      environment: str,
-      model_name: str,
-      llm_backend: str = llm_client.GENAI_BACKEND,
-  ):
-    """Initializes the GeminiMutator."""
-    self._llm = llm_client.get_backend(
-        llm_backend,
-        config=llm_config.with_sub_role("mutator"),
-    )
-    self.model_name = model_name
-    self._system_instruction = prompt_loader.load_system_instruction("mutator")
-    self.environment = environment
-    self.env_desc = prompt_loader.load_env_description(self.environment)
+  model_name: str
+  llm_config: llm_client.LLMConfig
+  llm_backend: str = llm_client.GENAI_BACKEND
 
-  def _get_system_instruction(self) -> str:
-    return self._system_instruction
 
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class GeminiRewardCodeMutatorConfig(MutatorConfig):
+  """Configuration for `GeminiRewardCodeMutator`."""
+
+  environment: str
+
+
+class Mutator(abc.ABC):
+  """Abstract interface for generating and mutating `Objective`s."""
+
+  @abc.abstractmethod
   def generate_diverse(
       self,
-      forbidden_codes: Sequence[str] | None = None,
+      forbidden_objectives: Sequence[types.Objective] | None = None,
       hint: str | None = None,
-  ) -> str:
-    """Generates a new reward function that is diverse from `forbidden_codes`."""
+  ) -> types.Objective:
+    """Generates a new objective distinct from `forbidden_objectives`."""
+
+  @abc.abstractmethod
+  def mutate(
+      self,
+      parent_objectives: Sequence[types.Objective],
+      forbidden_objectives: Sequence[types.Objective] | None = None,
+      mutation_hint: str | None = None,
+  ) -> types.Objective:
+    """Mutates or combines `parent_objectives`, avoiding `forbidden_objectives`."""
+
+
+class NeedsMutator(abc.ABC):
+  """Interface for components that construct and own an objective `Mutator`."""
+
+  @abc.abstractmethod
+  def create_mutator(self) -> Mutator:
+    """Creates the domain-specific `Mutator` used to synthesize objectives."""
+
+
+def _require_reward_code(objective: types.Objective) -> str:
+  """Validates that `objective` is a `RewardCodeObjective` and returns its code."""
+  if not isinstance(objective, types.RewardCodeObjective):
+    raise TypeError(
+        "GeminiRewardCodeMutator requires RewardCodeObjective, got"
+        f" {type(objective).__name__}."
+    )
+  return objective.code
+
+
+class GeminiRewardCodeMutator(Mutator):
+  """Uses Gemini to generate and mutate Python reward functions."""
+
+  def __init__(self, config: GeminiRewardCodeMutatorConfig):
+    """Initializes the GeminiRewardCodeMutator."""
+    self.config = config
+    self.llm_config = config.llm_config
+    self._llm = llm_client.get_backend(
+        config.llm_backend,
+        config=config.llm_config.with_sub_role("mutator"),
+    )
+    self.model_name = config.model_name
+    self._system_instruction = prompt_loader.load_system_instruction("mutator")
+    self.environment = config.environment
+    self.env_desc = prompt_loader.load_env_description(self.environment)
+
+  @override
+  def generate_diverse(
+      self,
+      forbidden_objectives: Sequence[types.Objective] | None = None,
+      hint: str | None = None,
+  ) -> types.RewardCodeObjective:
+    """Generates a new reward function distinct from `forbidden_objectives`."""
+    forbidden_codes = [
+        _require_reward_code(obj) for obj in (forbidden_objectives or ())
+    ]
 
     if forbidden_codes:
       template = prompt_loader.load_mutator_prompt("diverse_subsequent")
@@ -73,35 +129,38 @@ class GeminiMutator:
           llm_input=llm_client.LLMInput(
               model=self.model_name,
               prompt=prompt,
-              system_instruction=self._get_system_instruction(),
+              system_instruction=self._system_instruction,
           )
       )
-      return llm_parser.extract_code_block(response.text)
+      return types.RewardCodeObjective(
+          code=llm_parser.extract_code_block(response.text)
+      )
     except Exception as e:
       raise RuntimeError(f"Gemini generation failed: {e}") from e
 
+  @override
   def mutate(
       self,
-      parent_codes: Sequence[str],
-      forbidden_codes: Sequence[str] | None = None,
+      parent_objectives: Sequence[types.Objective],
+      forbidden_objectives: Sequence[types.Objective] | None = None,
       mutation_hint: str | None = None,
-  ) -> str:
-    """Generates a mutated reward function based on parents, avoiding `forbidden_codes`."""
+  ) -> types.RewardCodeObjective:
+    """Generates a mutated reward function based on parents."""
 
     parent_codes_str = "".join(
-        f"\n--- Parent {i+1} ---\n{code}\n"
-        for i, code in enumerate(parent_codes)
+        f"\n--- Parent {i+1} ---\n{_require_reward_code(objective)}\n"
+        for i, objective in enumerate(parent_objectives)
     )
 
     hint_str = ""
     if mutation_hint:
       hint_str = f"\n\nMutation Instruction/Hint:\n{mutation_hint}"
 
-    if forbidden_codes:
+    if forbidden_objectives:
       template = prompt_loader.load_mutator_prompt("mutate_with_forbidden")
       forbidden_codes_str = "".join(
-          f"\n--- Forbidden {i+1} ---\n{code}\n"
-          for i, code in enumerate(forbidden_codes)
+          f"\n--- Forbidden {i+1} ---\n{_require_reward_code(objective)}\n"
+          for i, objective in enumerate(forbidden_objectives)
       )
       prompt = template.format(
           env_desc=self.env_desc,
@@ -122,9 +181,11 @@ class GeminiMutator:
           llm_input=llm_client.LLMInput(
               model=self.model_name,
               prompt=prompt,
-              system_instruction=self._get_system_instruction(),
+              system_instruction=self._system_instruction,
           )
       )
-      return llm_parser.extract_code_block(response.text)
+      return types.RewardCodeObjective(
+          code=llm_parser.extract_code_block(response.text)
+      )
     except Exception as e:
       raise RuntimeError(f"Gemini mutation failed: {e}") from e
