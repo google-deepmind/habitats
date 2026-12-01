@@ -23,13 +23,11 @@ def normalize_by_columns(
     random_fitness: list[float] | np.ndarray,
     precision: int = 4,
 ) -> tuple[np.ndarray, np.ndarray]:
-  """Normalizes the fitness grid and optional random fitness column-wise to [0, 1].
+  """Normalizes the fitness grid and random fitness column-wise to [0, 1].
 
   Normalization is done per column (reward function) across all policies
-  (including the random policy if provided). If all values in a column are
-  equal,
-  they are all normalized to 1.0. Values are rounded to `precision` decimal
-  places.
+  (including the random policy). If all values in a column are equal, they are
+  all normalized to 1.0. Values are rounded to `precision` decimal places.
 
   Args:
     fitness_grid: Matrix of shape (N, M) or list of rows, where grid[i][j]
