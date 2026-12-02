@@ -15,6 +15,7 @@
 
 """Tests for QLearningInterface and MetaPolicy training/evolution loading."""
 
+import dataclasses
 import os
 from typing import Any, override
 
@@ -64,7 +65,161 @@ class _TwoStageRoutingEnv(dm_env.Environment):
     return specs.DiscreteArray(num_values=4, dtype=np.int64)
 
 
+class _IllegalActionCountingEnv(dm_env.Environment):
+  """Single-state, two-step environment in which action 0 is always illegal.
+
+  A legal action gives +1.0 and the illegal one gives -1.0; neither changes the
+  state. The environment counts the illegal actions it was stepped with.
+  """
+
+  def __init__(self):
+    self._steps = 0
+    self.num_illegal_actions = 0
+
+  def legal_actions(self) -> np.ndarray:
+    return np.array([False, True, True, True])
+
+  @override
+  def reset(self) -> dm_env.TimeStep:
+    self._steps = 0
+    return dm_env.restart(np.int64(0))
+
+  @override
+  def step(self, action: Any) -> dm_env.TimeStep:
+    self._steps += 1
+    is_illegal = int(action) == 0
+    self.num_illegal_actions += is_illegal
+    reward = -1.0 if is_illegal else 1.0
+    if self._steps >= 2:
+      return dm_env.termination(reward=reward, observation=np.int64(0))
+    return dm_env.transition(reward=reward, observation=np.int64(0))
+
+  @override
+  def observation_spec(self) -> specs.DiscreteArray:
+    return specs.DiscreteArray(num_values=2, dtype=np.int64)
+
+  @override
+  def action_spec(self) -> specs.DiscreteArray:
+    return specs.DiscreteArray(num_values=4, dtype=np.int64)
+
+
+class _IllegalBootstrapEnv(dm_env.Environment):
+  """Two-state chain in which only one action is legal in each state.
+
+  - State 0: only action 0 is legal; it moves to state 1 with reward 0.0. Any
+    other action gives -1.0 and stays in state 0.
+  - State 1: only action 1 is legal; it terminates with reward 0.0. Any other
+    action gives -1.0 and stays in state 1.
+  """
+
+  def __init__(self):
+    self._state = 0
+
+  def legal_actions(self) -> np.ndarray:
+    return np.arange(2) == self._state
+
+  @override
+  def reset(self) -> dm_env.TimeStep:
+    self._state = 0
+    return dm_env.restart(np.int64(0))
+
+  @override
+  def step(self, action: Any) -> dm_env.TimeStep:
+    if int(action) != self._state:
+      return dm_env.transition(reward=-1.0, observation=np.int64(self._state))
+    if self._state == 0:
+      self._state = 1
+      return dm_env.transition(reward=0.0, observation=np.int64(1))
+    return dm_env.termination(reward=0.0, observation=np.int64(1))
+
+  @override
+  def observation_spec(self) -> specs.DiscreteArray:
+    return specs.DiscreteArray(num_values=2, dtype=np.int64)
+
+  @override
+  def action_spec(self) -> specs.DiscreteArray:
+    return specs.DiscreteArray(num_values=2, dtype=np.int64)
+
+
 class QLearningInterfaceTest(absltest.TestCase):
+
+  def test_unmasked_training_takes_illegal_actions(self):
+    env = _IllegalActionCountingEnv()
+    interface = qlearning.QLearningInterface(
+        training_interface.TrainingInterfaceConfig(
+            num_episodes=50,
+            max_steps=5,
+            num_eval_episodes=1,
+            log_every=1000,
+            mask_illegal_actions=False,
+        )
+    )
+    policy = tabular.TabularPolicy(
+        policy_lib.ModelConfig(num_states=2, num_actions=4)
+    )
+
+    interface.train(lambda seed, playground: env, policy)
+
+    self.assertGreater(env.num_illegal_actions, 0)
+
+  def test_masked_training_and_evaluation_take_no_illegal_action(self):
+    env = _IllegalActionCountingEnv()
+    interface = qlearning.QLearningInterface(
+        training_interface.TrainingInterfaceConfig(
+            num_episodes=50,
+            max_steps=5,
+            num_eval_episodes=5,
+            log_every=10,
+        )
+    )
+    policy = tabular.TabularPolicy(
+        policy_lib.ModelConfig(num_states=2, num_actions=4)
+    )
+    env_factory = lambda seed, playground: env
+
+    output = interface.train(env_factory, policy)
+    eval_output = interface.evaluate(env_factory, policy)
+    random_eval_output = interface.evaluate(
+        env_factory, policy, is_random_policy=True
+    )
+
+    self.assertEqual(env.num_illegal_actions, 0)
+    # Every step is legal, so every two-step episode returns +2.0.
+    np.testing.assert_array_equal(output.episode_rewards, [2.0] * 50)
+    np.testing.assert_array_equal(eval_output.episode_rewards, [2.0] * 5)
+    np.testing.assert_array_equal(random_eval_output.episode_rewards, [2.0] * 5)
+    # The illegal action was never tried, so its value is untouched.
+    self.assertEqual(policy.q_table[0, 0], 0.0)
+
+  def test_masked_training_bootstraps_from_legal_actions_only(self):
+    config = training_interface.TrainingInterfaceConfig(
+        num_episodes=1,
+        max_steps=10,
+        num_eval_episodes=1,
+        max_eval_steps=1,
+        learning_rate=1.0,
+        discount_factor=1.0,
+        epsilon_start=0.0,
+        epsilon_min=0.0,
+    )
+    q_values = {}
+    for mask_illegal_actions in (False, True):
+      policy = tabular.TabularPolicy(
+          policy_lib.ModelConfig(num_states=2, num_actions=2)
+      )
+      # The illegal action of state 1 looks very valuable.
+      policy.q_table[1, 0] = 100.0
+      # Make the legal action of state 0 the greedy one.
+      policy.q_table[0, 1] = -1.0
+      interface = qlearning.QLearningInterface(
+          dataclasses.replace(config, mask_illegal_actions=mask_illegal_actions)
+      )
+      interface.train(lambda seed, playground: _IllegalBootstrapEnv(), policy)
+      q_values[mask_illegal_actions] = policy.q_table[0, 0]
+
+    # Unmasked, state 0 inherits the value of the illegal action of state 1.
+    self.assertEqual(q_values[False], 100.0)
+    self.assertEqual(q_values[True], 0.0)
 
   def test_exploration_fraction_sets_epsilon_schedule(self):
     interface = qlearning.QLearningInterface(
@@ -211,6 +366,41 @@ class QLearningMetaPolicyTest(absltest.TestCase):
     np.testing.assert_array_equal(
         restored_meta.policies[1].q_table, sub1_before
     )
+
+  def test_masked_meta_policy_training_takes_no_illegal_action(self):
+    # Both sub-policies prefer action 0, which the environment rejects.
+    sub_paths = []
+    for idx, fallback_action in enumerate([1, 3]):
+      sub_policy = tabular.TabularPolicy(self.sub_model_config)
+      sub_policy.q_table[:, 0] = 10.0
+      sub_policy.q_table[:, fallback_action] = 5.0
+      sub_path = os.path.join(self.temp_dir, f"illegal_sub_{idx}")
+      sub_policy.save(sub_path)
+      sub_paths.append(sub_path)
+    meta_config = self.meta_config.with_sub_policy_paths(sub_paths)
+    env_factory = lambda seed, playground: env
+
+    illegal_action_counts = {}
+    for mask_illegal_actions in (False, True):
+      env = _IllegalActionCountingEnv()
+      interface = qlearning.QLearningInterface(
+          training_interface.TrainingInterfaceConfig(
+              num_episodes=20,
+              max_steps=5,
+              num_eval_episodes=5,
+              log_every=10,
+              mask_illegal_actions=mask_illegal_actions,
+          )
+      )
+      meta_policy = tabular.TabularMetaPolicy(meta_config)
+      interface.train(env_factory, meta_policy)
+      interface.evaluate(env_factory, meta_policy)
+      illegal_action_counts[mask_illegal_actions] = env.num_illegal_actions
+
+    # Unmasked, every step takes the sub-policies' illegal favorite: 20 training
+    # episodes, 3 in-training evaluations and 1 final evaluation of 5 episodes.
+    self.assertEqual(illegal_action_counts[False], 2 * (20 + 4 * 5))
+    self.assertEqual(illegal_action_counts[True], 0)
 
 
 if __name__ == "__main__":

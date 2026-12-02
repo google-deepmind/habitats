@@ -155,6 +155,10 @@ class TrainingInterfaceConfig:
   gae_lambda: float = 0.95
   log_every: int = 1000
   playground: bool = False
+  # Whether Q-learning only selects actions that the environment reports as
+  # legal, during both training and evaluation. Environments that do not report
+  # legal actions are unaffected.
+  mask_illegal_actions: bool = True
   num_actors: int = 1
   init_noise_std: float = 1.0
   reward_scaling: float = 1.0

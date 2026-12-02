@@ -30,6 +30,22 @@ import numpy as np
 TabularPolicyLike = tabular.TabularPolicy | tabular.TabularMetaPolicy
 
 
+def _sample_action(num_actions: int, legal_actions: np.ndarray | None) -> int:
+  """Returns a uniformly random action, among the legal ones if a mask is given."""
+  if legal_actions is None:
+    return int(np.random.randint(num_actions))
+  return int(np.random.choice(np.flatnonzero(legal_actions)))
+
+
+def _max_action_value(
+    action_values: np.ndarray, legal_actions: np.ndarray | None
+) -> float:
+  """Returns the highest value, among the legal actions if a mask is given."""
+  if legal_actions is None:
+    return float(np.max(action_values))
+  return float(np.max(action_values[legal_actions]))
+
+
 class QLearningInterface(
     training_interface.TrainingInterface[TabularPolicyLike]
 ):
@@ -48,7 +64,9 @@ class QLearningInterface(
 
     # Adapt the environment and extract the trainable policy component so flat
     # policies and hierarchical meta-policies are trained identically.
-    env = policy.wrap_env(base_env)
+    env = policy.wrap_env(
+        base_env, mask_illegal_actions=self.config.mask_illegal_actions
+    )
     trainable_policy = policy.trainable_policy
     actor_writer, learner_writer, eval_writer = self._create_metric_writers()
 
@@ -108,20 +126,28 @@ class QLearningInterface(
     """Runs a single Q-learning episode and returns (reward, steps, mean_td_loss)."""
     timestep = env.reset()
     state = int(timestep.observation)
+    legal_actions = self._legal_actions(env)
     total_reward = 0.0
     total_td_loss = 0.0
     steps = 0
 
     for _ in range(self.config.max_steps):
       if np.random.rand() < epsilon:
-        action = int(np.random.randint(trainable_policy.num_actions))
+        action = _sample_action(trainable_policy.num_actions, legal_actions)
       else:
-        action = int(trainable_policy.get_action(state, exploit=False))
+        action = int(
+            trainable_policy.get_action(
+                state, exploit=False, legal_actions=legal_actions
+            )
+        )
       timestep = env.step(action)
       next_state = int(timestep.observation)
       reward = float(timestep.reward)
+      next_legal_actions = self._legal_actions(env)
 
-      best_next_q = np.max(trainable_policy.q_table[next_state])
+      best_next_q = _max_action_value(
+          trainable_policy.q_table[next_state], next_legal_actions
+      )
       target = (
           reward
           + (1.0 - float(timestep.last()))
@@ -135,6 +161,7 @@ class QLearningInterface(
       )
 
       state = next_state
+      legal_actions = next_legal_actions
       total_reward += reward
       total_td_loss += float(td_error**2)
       steps += 1
@@ -144,6 +171,30 @@ class QLearningInterface(
 
     mean_td_loss = total_td_loss / max(1, steps)
     return total_reward, steps, mean_td_loss
+
+  def _legal_actions(self, env: dm_env.Environment) -> np.ndarray | None:
+    """Returns the mask of actions to choose from, or None for all of them.
+
+    Environments report their legal actions through a `legal_actions()` method
+    returning one boolean per discrete action. Those that do not define it
+    treat every action as legal.
+
+    Args:
+      env: The environment about to be stepped.
+
+    Returns:
+      The legal-action mask of `env` if masking is enabled and `env` reports at
+      least one legal action; None otherwise.
+    """
+    if not self.config.mask_illegal_actions:
+      return None
+    legal_actions_fn = getattr(env, "legal_actions", None)
+    if legal_actions_fn is None:
+      return None
+    legal_actions = np.asarray(legal_actions_fn(), dtype=bool)
+    if not legal_actions.any():
+      return None
+    return legal_actions
 
   def _should_log(self, episode: int) -> bool:
     """Returns whether metrics should be logged for `episode`."""
@@ -261,10 +312,15 @@ class QLearningInterface(
       steps = 0
 
       for _ in range(self.config.max_eval_steps):
+        legal_actions = self._legal_actions(env)
         if is_random_policy:
-          action = int(np.random.randint(num_env_actions))
+          action = _sample_action(num_env_actions, legal_actions)
         else:
-          action = int(policy.get_action(state, exploit=True))
+          action = int(
+              policy.get_action(
+                  state, exploit=True, legal_actions=legal_actions
+              )
+          )
         timestep = env.step(action)
         next_state = int(timestep.observation)
         reward = float(timestep.reward)
