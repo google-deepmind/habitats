@@ -53,9 +53,9 @@ _GENAI_ERRORS = (
 _HTTP_CLIENT_MODULE = "httpx"
 
 # Retry schedule for transient GenAI errors: fuzzed exponential backoff.
-_GENAI_NUM_RETRIES = 5
+_GENAI_NUM_RETRIES = 10
 _GENAI_INITIAL_DELAY_SEC = 1.0
-_GENAI_MAX_DELAY_SEC = 60.0
+_GENAI_MAX_DELAY_SEC = 120.0
 
 GENAI_BACKEND = "genai"
 

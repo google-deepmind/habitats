@@ -212,8 +212,8 @@ class GenAiLLMTest(parameterized.TestCase):
       self._llm().generate(_INPUT)
 
     self.assertIs(raised.exception.__cause__, api_error)
-    # 1 initial attempt + 5 retries.
-    self.assertEqual(self.client.models.generate_content.call_count, 6)
+    # 1 initial attempt + 10 retries.
+    self.assertEqual(self.client.models.generate_content.call_count, 11)
 
   def test_backoff_is_exponential_and_capped(self):
     self.client.models.generate_content.side_effect = _api_error(503)
@@ -223,7 +223,7 @@ class GenAiLLMTest(parameterized.TestCase):
 
     self.assertEqual(
         [c.args[0] for c in self.sleep.call_args_list],
-        [1.0, 2.0, 4.0, 8.0, 16.0],
+        [1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0, 120.0, 120.0, 120.0],
     )
 
 
