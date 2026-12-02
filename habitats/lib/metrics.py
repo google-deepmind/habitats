@@ -23,11 +23,19 @@ def normalize_by_columns(
     random_fitness: list[float] | np.ndarray,
     precision: int = 4,
 ) -> tuple[np.ndarray, np.ndarray]:
-  """Normalizes the fitness grid and random fitness column-wise to [0, 1].
+  """Min-max normalizes each column of the fitness grid over the policies.
 
-  Normalization is done per column (reward function) across all policies
-  (including the random policy). If all values in a column are equal, they are
-  all normalized to 1.0. Values are rounded to `precision` decimal places.
+  Each column (reward function) is scaled so that the worst policy maps to 0.0
+  and the best policy to 1.0. A column on which all policies obtain the same
+  return is normalized to 0.0.
+
+  The random policy is mapped with the same affine transform as the policies of
+  its column, but does not define the range, so it can fall outside [0, 1]. It
+  is clipped to [-1, 2]: since policies are in [0, 1], this leaves every
+  comparison between a policy and the random policy with a margin below 1
+  unchanged on both sides. On a column where all policies are equal, the random
+  policy is -1.0, 0.0 or 1.0 if it is below, equal to or above them. Values are
+  rounded to `precision` decimal places.
 
   Args:
     fitness_grid: Matrix of shape (N, M) or list of rows, where grid[i][j]
@@ -49,7 +57,7 @@ def normalize_by_columns(
         f" {grid_arr.shape}"
     )
 
-  num_rows, num_cols = grid_arr.shape
+  num_cols = grid_arr.shape[1]
 
   random_arr = np.asarray(random_fitness, dtype=float)
   if random_arr.ndim != 1 or len(random_arr) != num_cols:
@@ -58,36 +66,29 @@ def normalize_by_columns(
         f" {random_arr.shape}"
     )
 
-  norm_grid = np.zeros_like(grid_arr)
-  norm_random = np.zeros(num_cols, dtype=float)
+  min_vals = grid_arr.min(axis=0)
+  max_vals = grid_arr.max(axis=0)
+  ranges = max_vals - min_vals
+  is_constant = ranges == 0
+  # Avoids dividing by zero on constant columns, which are set below.
+  safe_ranges = np.where(is_constant, 1.0, ranges)
 
-  for j in range(num_cols):
-    col_values = [float(grid_arr[i, j]) for i in range(num_rows)]
-    if random_arr is not None:
-      col_values.append(float(random_arr[j]))
+  norm_grid = (grid_arr - min_vals) / safe_ranges
+  norm_grid[:, is_constant] = 0.0
 
-    min_val = min(col_values)
-    max_val = max(col_values)
+  norm_random = np.clip((random_arr - min_vals) / safe_ranges, -1.0, 2.0)
+  norm_random = np.where(
+      is_constant, np.sign(random_arr - min_vals), norm_random
+  )
 
-    if max_val == min_val:
-      norm_col = [1.0 for _ in col_values]
-    else:
-      norm_col = [
-          round((v - min_val) / (max_val - min_val), precision)
-          for v in col_values
-      ]
-
-    for i in range(num_rows):
-      norm_grid[i, j] = norm_col[i]
-      norm_random[j] = norm_col[-1]
-
-  return norm_grid, norm_random
+  return np.round(norm_grid, precision), np.round(norm_random, precision)
 
 
 def format_fitness_grid(
     agent_ids: list[str],
     fitness_grid: list[list[float]] | np.ndarray,
     random_fitness: list[float] | np.ndarray,
+    precision: int = 4,
 ) -> str:
   """Formats a fitness grid into a normalized, aligned ASCII table string.
 
@@ -95,6 +96,7 @@ def format_fitness_grid(
     agent_ids: list of agent IDs corresponding to the rows/columns.
     fitness_grid: 2D array or nested list of fitness scores.
     random_fitness: Random baseline scores for column normalization.
+    precision: Number of decimal places of the normalized scores.
 
   Returns:
     Formatted string table with columns and rows labeled by agent IDs.
@@ -103,7 +105,7 @@ def format_fitness_grid(
     return ""
 
   norm_grid, _ = normalize_by_columns(
-      fitness_grid, random_fitness=random_fitness, precision=4
+      fitness_grid, random_fitness=random_fitness, precision=precision
   )
   if norm_grid.size == 0:
     return ""
@@ -112,7 +114,7 @@ def format_fitness_grid(
   for i, aid_i in enumerate(agent_ids):
     grid_str += f"{aid_i:<10}"
     for j in range(len(agent_ids)):
-      grid_str += f" {norm_grid[i, j]:10.4f}"
+      grid_str += f" {norm_grid[i, j]:10.{precision}f}"
     grid_str += "\n"
   return grid_str
 
@@ -123,9 +125,8 @@ def calculate_behavioral_diversity(
   """Calculates the average pairwise cosine distance between policy profiles.
 
   Profiles with a zero norm (e.g. a policy normalized to 0 under every reward
-  because it is worse than the random policy everywhere) have no direction, so
-  they are excluded instead of counting as maximally distant from every other
-  profile.
+  because it is the worst policy everywhere) have no direction, so they are
+  excluded instead of counting as maximally distant from every other profile.
 
   Args:
     fitness_grid: n x n grid where grid[i] is the performance profile of Policy

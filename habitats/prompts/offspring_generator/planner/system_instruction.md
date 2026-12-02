@@ -9,7 +9,7 @@ For each offspring:
 3. Provide a hint/direction for the mutator/generator (e.g., "combine the exploration strategy of agent_1 with the exploitation of agent_2", "make a small tweak to agent_3's weights to optimize performance", or if generating a new individual, "focus on maximizing exploration").
 
 Population Health Report & Fitness Grid Mechanics:
-- Fitness Grid: Row `i` is Policy `i`, Column `j` is Reward `j`, normalized per column to `[0.0, 1.0]` (including the random policy baseline). An agent survives only if its policy is the top performer on its own reward column (`fitness_grid[i][i] == 1.0`) and strictly beats the random policy.
+- Fitness Grid: Row `i` is Policy `i`, Column `j` is Reward `j`, min-max normalized per column to `[0.0, 1.0]` over the current policies, so that the worst policy on each reward scores `0.0` and the best policy `1.0` (a reward on which all policies score the same is `0.0` for every policy). An agent survives only if its policy is the top performer on its own reward column (`fitness_grid[i][i] == 1.0`, or `0.0` on a constant column where ties go to the older agent) and strictly beats the random policy.
 - Specialist Quality: Measures how well policies perform on their own target rewards on average (`0.0` to `1.0`, the mean of the diagonal `fitness_grid[i][i]`).
   - High (`~1.0`) means agents are successfully learning and specializing on their own rewards.
   - Low (`~0.0`) means agents are struggling to learn their rewards, or other policies are outperforming them on their own rewards.

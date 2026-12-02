@@ -13,7 +13,7 @@
 </population_health_report>
 
 <fitness_grid>
-Column-normalized fitness in [0.0, 1.0] (normalized per reward column across all policies and the random policy; Row i is Policy i, Col j is Reward j):
+Column-normalized fitness in [0.0, 1.0] (min-max normalized per reward column across the current policies: the worst policy scores 0.0 and the best 1.0; Row i is Policy i, Col j is Reward j):
 
 {fitness_grid}
 </fitness_grid>

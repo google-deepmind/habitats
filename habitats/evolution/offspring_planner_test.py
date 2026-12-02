@@ -165,7 +165,7 @@ class OffspringPlannerTest(absltest.TestCase):
     self.assertNotIn("at most", prompt)
 
   @mock.patch.object(llm_client, "get_backend", autospec=True)
-  def test_fitness_grid_normalizes_columns_using_random_fitness(
+  def test_fitness_grid_normalizes_columns_over_policies(
       self, mock_get_backend
   ):
     mock_llm = mock.MagicMock()
@@ -183,23 +183,34 @@ class OffspringPlannerTest(absltest.TestCase):
     agents = {
         "agent_0": _make_agent("agent_0", "return 1.0"),
         "agent_1": _make_agent("agent_1", "return 2.0"),
+        "agent_2": _make_agent("agent_2", "return 3.0"),
     }
     gen_data = types.GenerationData(
         generation=1,
         agents=agents,
-        fitness_grid=[[10.0, 100.0], [20.0, 50.0]],
-        random_fitness=[0.0, 0.0],
-        generalization_scores={"agent_0": 0.75, "agent_1": 0.75},
-        selected_agents=["agent_0", "agent_1"],
-        specialist_quality=0.5,
+        fitness_grid=[
+            [10.0, 100.0, 5.0],
+            [15.0, 75.0, 5.0],
+            [20.0, 50.0, 5.0],
+        ],
+        random_fitness=[0.0, 0.0, 0.0],
+        generalization_scores={
+            "agent_0": 0.75,
+            "agent_1": 0.75,
+            "agent_2": 0.75,
+        },
+        selected_agents=["agent_0", "agent_1", "agent_2"],
+        specialist_quality=0.33,
         behavioral_diversity=0.2,
     )
 
     planner.plan_generation(prev_gens=[gen_data], max_new_offspring_count=2)
     prompt = mock_llm.generate.call_args.kwargs["llm_input"].prompt
-    self.assertIn("0.5000", prompt)
-    self.assertIn("1.0000", prompt)
-    self.assertNotIn("100.0000", prompt)
+    grid_section = prompt.split("<fitness_grid>")[1].split("</fitness_grid>")[0]
+    self.assertIn("0.0000", grid_section)
+    self.assertIn("0.5000", grid_section)
+    self.assertIn("1.0000", grid_section)
+    self.assertNotIn("100.0000", grid_section)
 
   @mock.patch.object(llm_client, "get_backend", autospec=True)
   def test_generation_report_prints_reward_code_only_once_per_agent(
