@@ -24,6 +24,7 @@ import numpy as np
 
 
 TrainingOutput = training_interface.TrainingOutput
+TrainingStatistics = training_interface.TrainingStatistics
 
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
@@ -35,7 +36,7 @@ class AgentData:
     reward_code: The code defining the agent's reward function.
     generation: The generation number of this agent.
     generalization_score: The generalization score of this agent.
-    training_output: The output of the training process for this agent.
+    training_statistics: Compact summary statistics from training this agent.
     reasoning: The reasoning behind the agent's reward code.
     embedding: The embedding of the agent's reward code.
     path: The path to the agent's checkpoint.
@@ -46,7 +47,11 @@ class AgentData:
   reward_code: str
   generation: int
   generalization_score: float
-  training_output: training_interface.TrainingOutput
+  training_statistics: training_interface.TrainingStatistics = (
+      dataclasses.field(
+          default_factory=training_interface.TrainingStatistics.empty
+      )
+  )
   reasoning: str
   embedding: list[float]
   path: str
@@ -55,7 +60,7 @@ class AgentData:
   @property
   def trained(self) -> bool:
     """Returns whether the agent has been trained."""
-    return not self.training_output.is_empty()
+    return not self.training_statistics.is_empty()
 
   def to_json(self) -> str:
     """Returns the agent data as a JSON string."""

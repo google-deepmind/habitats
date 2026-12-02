@@ -114,7 +114,7 @@ class OffspringGenerator(abc.ABC):
         parent_ids=parent_ids,
         reasoning=reasoning,
         generation=generation,
-        training_output=training_interface.TrainingOutput.empty(),
+        training_statistics=training_interface.TrainingStatistics.empty(),
         generalization_score=0,
         embedding=[],
         path="",

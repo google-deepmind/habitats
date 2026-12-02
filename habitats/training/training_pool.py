@@ -57,7 +57,7 @@ class TrainingWorkerInterface(Protocol):
       self,
       agent: types.AgentData,
       checkpoint_path: str,
-  ) -> training_interface.TrainingOutput:
+  ) -> training_interface.TrainingStatistics:
     """Trains a policy using the agent's evolved reward function.
 
     Args:
@@ -65,8 +65,8 @@ class TrainingWorkerInterface(Protocol):
       checkpoint_path: Where to save the trained policy.
 
     Returns:
-      The training output, which holds the error if the agent's reward code
-      made training fail.
+      Summary training statistics, which hold the error if the agent's reward
+      code made training fail.
     """
     pass
 
@@ -140,7 +140,7 @@ class TrainingWorker:
       self,
       agent: types.AgentData,
       checkpoint_path: str,
-  ) -> training_interface.TrainingOutput:
+  ) -> training_interface.TrainingStatistics:
     """See `TrainingWorkerInterface.train`."""
     seed = self._base_interface_config.seed
     random.seed(seed)
@@ -164,10 +164,10 @@ class TrainingWorker:
     )
     env_factory = self._make_reward_env_factory(agent.reward_code)
     try:
-      return interface.train(env_factory, policy)
+      return interface.train(env_factory, policy).statistics()
     except _AGENT_ERRORS as e:
       logging.exception("Training failed for agent %s.", agent.id)
-      return training_interface.TrainingOutput.failure(
+      return training_interface.TrainingStatistics.failure(
           f"{type(e).__name__}: {e}"
       )
 
@@ -273,14 +273,14 @@ class TrainingPool:
         (agent_ckpt_dir / "data.json").write_text(agent.to_json())
 
         with trace(f"agent {agent_id}: Training"):
-          training_output = worker.train(
+          training_statistics = worker.train(
               agent=agent,
               checkpoint_path=agent_ckpt_path,
           )
 
         updated_agent = dataclasses.replace(
             agent,
-            training_output=training_output,
+            training_statistics=training_statistics,
             path=agent_ckpt_path,
         )
         (agent_ckpt_dir / "data.json").write_text(updated_agent.to_json())

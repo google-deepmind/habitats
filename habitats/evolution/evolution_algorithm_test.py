@@ -37,7 +37,7 @@ def _agent(agent_id: str) -> types.AgentData:
       reward_code="",
       generation=0,
       generalization_score=0.0,
-      training_output=training_interface.TrainingOutput.empty(),
+      training_statistics=training_interface.TrainingStatistics.empty(),
       reasoning="",
       embedding=[],
       path="",
@@ -47,7 +47,7 @@ def _agent(agent_id: str) -> types.AgentData:
 def _failed_agent(agent_id: str, error: str) -> types.AgentData:
   return dataclasses.replace(
       _agent(agent_id),
-      training_output=training_interface.TrainingOutput.failure(error),
+      training_statistics=training_interface.TrainingStatistics.failure(error),
   )
 
 

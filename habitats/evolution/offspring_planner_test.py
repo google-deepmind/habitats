@@ -33,7 +33,7 @@ def _make_agent(
       reward_code=code,
       generation=generation,
       generalization_score=0.0,
-      training_output=training_interface.TrainingOutput.empty(),
+      training_statistics=training_interface.TrainingStatistics.empty(),
       reasoning="test",
       embedding=[],
       path="",

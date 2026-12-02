@@ -48,7 +48,7 @@ def _make_dummy_agent(
       reward_code=reward_code,
       generation=0,
       generalization_score=0.0,
-      training_output=training_interface.TrainingOutput.empty(),
+      training_statistics=training_interface.TrainingStatistics.empty(),
       reasoning="test",
       embedding=[0.0],
       path=ckpt_path,
@@ -82,9 +82,13 @@ class TrainingPoolTest(absltest.TestCase):
     ckpt_path = os.path.join(self.temp_dir, "agent_0")
 
     # 1. Test train
-    train_out = worker.train(agent=agent, checkpoint_path=ckpt_path)
-    self.assertIsInstance(train_out, training_interface.TrainingOutput)
-    self.assertNotEmpty(train_out.episode_rewards)
+    train_stats = worker.train(agent=agent, checkpoint_path=ckpt_path)
+    self.assertIsInstance(train_stats, training_interface.TrainingStatistics)
+    self.assertFalse(train_stats.is_empty())
+    self.assertGreater(train_stats.num_episodes, 0)
+    self.assertIsNotNone(train_stats.avg_reward)
+    self.assertIsNotNone(train_stats.start_reward)
+    self.assertIsNotNone(train_stats.end_reward)
 
     # Update agent with saved path
     trained_agent = _make_dummy_agent("agent_0", ckpt_path=ckpt_path)
@@ -147,7 +151,7 @@ class TrainingPoolTest(absltest.TestCase):
 
   def _train_with_interface(
       self, interface: training_interface.TrainingInterface
-  ) -> training_interface.TrainingOutput:
+  ) -> training_interface.TrainingStatistics:
     """Trains an agent with a TrainingWorker that uses `interface`."""
     worker = training_pool.TrainingWorker(self.training_config)
     with mock.patch.object(
@@ -172,7 +176,8 @@ class TrainingPoolTest(absltest.TestCase):
     self.assertLen(trained_agents, 4)
     for agent_id, agent in trained_agents.items():
       self.assertEqual(agent.id, agent_id)
-      self.assertFalse(agent.training_output.is_empty())
+      self.assertTrue(agent.trained)
+      self.assertFalse(agent.training_statistics.is_empty())
       self.assertTrue(os.path.exists(agent.path))
 
   def test_pool_traces_training_and_evaluation(self):
@@ -318,6 +323,40 @@ class TrainingPoolTest(absltest.TestCase):
         policy_agent=None,
     )
     self.assertNotEmpty(random_eval_out.episode_rewards)
+
+  def test_training_output_statistics(self):
+    output = training_interface.TrainingOutput(
+        episode_rewards=np.array([1.0, 5.0, 3.0]),
+        episode_lengths=np.array([10, 20, 30]),
+        epsilons=np.array([1.0, 0.5, 0.1]),
+    )
+    stats = output.statistics()
+    self.assertFalse(stats.is_empty())
+    self.assertEqual(stats.num_episodes, 3)
+    assert stats.avg_reward is not None
+    self.assertAlmostEqual(stats.avg_reward, 3.0)
+    self.assertEqual(stats.start_reward, 1.0)
+    self.assertEqual(stats.end_reward, 3.0)
+    self.assertEqual(stats.min_reward, 1.0)
+    self.assertEqual(stats.max_reward, 5.0)
+    assert stats.avg_episode_length is not None
+    self.assertAlmostEqual(stats.avg_episode_length, 20.0)
+    self.assertEqual(stats.final_epsilon, 0.1)
+    self.assertIsNone(stats.error)
+
+    empty_stats = training_interface.TrainingOutput.empty().statistics()
+    self.assertTrue(empty_stats.is_empty())
+    self.assertIsNone(empty_stats.avg_reward)
+    self.assertIsNone(empty_stats.start_reward)
+    self.assertIsNone(empty_stats.end_reward)
+    self.assertIsNone(empty_stats.avg_episode_length)
+    self.assertIsNone(empty_stats.final_epsilon)
+
+    failed_stats = training_interface.TrainingOutput.failure(
+        "boom"
+    ).statistics()
+    self.assertTrue(failed_stats.is_empty())
+    self.assertEqual(failed_stats.error, "boom")
 
 
 if __name__ == "__main__":

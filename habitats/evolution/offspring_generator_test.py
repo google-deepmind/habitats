@@ -36,7 +36,7 @@ def _make_generation(
           reward_code=code,
           generation=generation,
           generalization_score=0.5,
-          training_output=training_interface.TrainingOutput.empty(),
+          training_statistics=training_interface.TrainingStatistics.empty(),
           reasoning="",
           embedding=[],
           path="",

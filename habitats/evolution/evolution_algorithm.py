@@ -404,7 +404,7 @@ class EvolutionAlgorithm:
           id=agent_id,
           generation=0,
           reward_code=reward_code,
-          training_output=training_interface.TrainingOutput.empty(),
+          training_statistics=training_interface.TrainingStatistics.empty(),
           generalization_score=0,
           parent_ids=[],
           embedding=[],
@@ -448,7 +448,7 @@ def drop_failed_agents(
   trained_agents = {}
   failed_agents = {}
   for agent_id, agent in agents.items():
-    error = agent.training_output.error
+    error = agent.training_statistics.error
     if error is None:
       trained_agents[agent_id] = agent
     else:
