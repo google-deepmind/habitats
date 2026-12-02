@@ -33,8 +33,8 @@ import numpy as np
 
 
 _DUMMY_REWARD_CODE = """
-def compute_reward(env, state, action, next_state, done, info, base_reward) -> float:
-  return float(base_reward)
+def compute_reward(env, state, action, next_state, done, info) -> float:
+  return 0.0
 """
 
 

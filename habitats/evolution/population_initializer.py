@@ -19,11 +19,13 @@ import abc
 from collections.abc import Callable, Sequence
 import dataclasses
 import enum
+import textwrap
 
 from habitats.lib import class_registry
 from habitats.lib import llm_client
 from habitats.lib import llm_parser
 from habitats.lib import prompt_loader
+
 
 class PopulationInitializerName(enum.StrEnum):
   """Names of the strategies that create the initial population's rewards."""
@@ -78,11 +80,13 @@ class PopulationInitializer(abc.ABC):
 class SameRewardInitializer(PopulationInitializer):
   """Initializes a population of policies with the same reward function."""
 
-  DEFAULT_REWARD_FUNCTION = """
-def compute_reward(env, state, action, next_state, done, info, base_reward) -> tuple[float, bool]:
-  # Default reward function: just return the base environment reward
-  return base_reward, done
-"""
+  DEFAULT_REWARD_FUNCTION = textwrap.dedent("""\
+      def compute_reward(
+          env, state, action, next_state, done, info
+      ) -> tuple[float, bool]:
+        # Default reward function: constant zero reward
+        return 0.0 * done, done
+      """)
 
   def __init__(self, config: PopulationInitializerConfig):
     """Initializes the same-reward initializer."""

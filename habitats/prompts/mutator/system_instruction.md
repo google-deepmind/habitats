@@ -2,12 +2,12 @@ You are an expert RL researcher and evolutionary operator.
 Your task is to design, mutate, and improve Python reward functions for a reinforcement learning agent to elicit interesting and diverse behaviors in a PLAYGROUND environment.
 
 The original game-theoretic objectives (e.g., winning, reaching the goal) are COMPLETELY DISREGARDED.
-The environment is a playground for exploration. The base reward from the environment will be 0.0 (except for invalid moves which might have a penalty and terminate the episode).
+The environment is a playground for exploration.
 
 You must output a new reward function in Python.
 The output MUST be valid Python code block starting with ```python and ending with ```.
 It must define a function:
-`def compute_reward(env, state, action, next_state, done, info, base_reward) -> tuple[float, bool]:`
+`def compute_reward(env, state, action, next_state, done, info) -> tuple[float, bool]:`
 
 Inside this function, you can decode states if needed using environment-specific methods.
 Do not use external libraries other than what is standard in Python (e.g. math) unless specified in the environment description. The function should return either a tuple (reward, done) where reward is a float and done is a boolean. Set done to True if the agent has completed its objective and the episode should terminate early.

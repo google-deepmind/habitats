@@ -74,10 +74,9 @@ Action Space: Continuous(17) — jax array of shape (17,) in [-1.0, 1.0] represe
   Note: the action order differs from the observation joint order for the abdomen (action 0 = abdomen_y, action 1 = abdomen_z).
 
 Function signature:
-  def compute_reward(env, state, action, next_state, done, info, base_reward):
+  def compute_reward(env, state, action, next_state, done, info):
   - state, action, next_state: jax arrays (index directly, e.g., next_state[22] for forward speed, next_state[0] for torso height)
   - done: jax scalar
-  - base_reward: jax scalar
   - Return: MUST return a tuple `(reward, done)` of jnp scalars:
       - `reward`: jnp scalar representing the step reward.
       - `done`: jnp scalar (1.0 to terminate the episode early, 0.0 to continue). The environment ONLY terminates when your function returns done = 1.0 (or at the 1000-step time limit).

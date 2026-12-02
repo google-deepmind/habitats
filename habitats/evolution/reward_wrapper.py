@@ -106,13 +106,10 @@ class BraxEvolvedRewardWrapper(brax_envs.Wrapper):
     prev_obs = state.obs
     next_state = self.env.step(state, action)
     obs = next_state.obs
-    base_reward = next_state.reward
     done = next_state.done
 
     try:
-      res = self.reward_fn(
-          self, prev_obs, action, obs, done, next_state.info, base_reward
-      )
+      res = self.reward_fn(self, prev_obs, action, obs, done, next_state.info)
       if isinstance(res, tuple):
         reward, custom_done = res
       else:
@@ -179,7 +176,7 @@ class EvolvedRewardWrapper(dm_env.Environment, brax_env.BraxEnv):
   """Wraps an environment to use an evolved reward function.
 
   The reward function is defined as Python code that must implement
-  `compute_reward(env, state, action, next_state, done, info, base_reward)`.
+  `compute_reward(env, state, action, next_state, done, info)`.
 
   A transition with a NaN or infinite reward or observation ends the episode
   with a zero reward. The check runs on the host, so it supports pure-Python
@@ -239,24 +236,19 @@ class EvolvedRewardWrapper(dm_env.Environment, brax_env.BraxEnv):
     self.current_state = obs
 
     done = timestep.last()
-    base_reward = timestep.reward
-    if base_reward is None:
-      base_reward = 0.0
 
     info = {}
     custom_done = False
     try:
-      # Pass the env, state transition, done flag, info dict, and base reward.
-      res = self.reward_fn(
-          self.env, prev_state, action, obs, done, info, base_reward
-      )
+      # Pass the env, state transition, done flag, info dict.
+      res = self.reward_fn(self.env, prev_state, action, obs, done, info)
       if isinstance(res, tuple):
         reward, custom_done = res
       else:
         reward = res
     # Catch all to prevent LLM-generated reward code from crashing the training.
     except Exception:  # pylint: disable=broad-exception-caught
-      reward = base_reward
+      reward = 0.0
       logging.exception('Error in evolved reward function')
 
     if not numerics.all_finite((reward, obs)):

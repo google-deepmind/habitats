@@ -210,25 +210,11 @@ def _non_finite_terminations(state: brax_envs.State) -> np.ndarray:
 class EvolvedRewardWrapperTest(absltest.TestCase):
   """Tests for standard EvolvedRewardWrapper wrapping dm_env."""
 
-  def test_custom_reward_basic(self):
-    """Verifies adding a custom reward function that scales and shifts base reward."""
-    base_env = DummyDmEnv()
-    reward_code = """
-def compute_reward(env, state, action, next_state, done, info, base_reward) -> float:
-  return base_reward * 2.0 + 3.0
-"""
-    wrapped = reward_wrapper.EvolvedRewardWrapper(base_env, reward_code)
-    wrapped.reset()
-    ts = wrapped.step(0)
-    # base_reward is 1.0; custom is 1.0 * 2.0 + 3.0 = 5.0
-    self.assertEqual(ts.reward, 5.0)
-    self.assertFalse(ts.last())
-
   def test_custom_reward_state_and_action_dependent(self):
     """Verifies reward function receives state transition, action, and done."""
     base_env = DummyDmEnv()
     reward_code = """
-def compute_reward(env, state, action, next_state, done, info, base_reward) -> float:
+def compute_reward(env, state, action, next_state, done, info) -> float:
   # state is previous obs, next_state is current obs
   delta_x = next_state[0] - state[0]
   return float(delta_x + action)
@@ -242,7 +228,7 @@ def compute_reward(env, state, action, next_state, done, info, base_reward) -> f
     """Verifies returning (reward, True) terminates the episode early."""
     base_env = DummyDmEnv()
     reward_code = """
-def compute_reward(env, state, action, next_state, done, info, base_reward):
+def compute_reward(env, state, action, next_state, done, info):
   # Terminate on first step with reward 10.0
   return 10.0, True
 """
@@ -258,7 +244,7 @@ def compute_reward(env, state, action, next_state, done, info, base_reward):
     """Verifies returning (reward, False) preserves ongoing episode."""
     base_env = DummyDmEnv()
     reward_code = """
-def compute_reward(env, state, action, next_state, done, info, base_reward):
+def compute_reward(env, state, action, next_state, done, info):
   return 42.0, False
 """
     wrapped = reward_wrapper.EvolvedRewardWrapper(base_env, reward_code)
@@ -273,8 +259,8 @@ def compute_reward(env, state, action, next_state, done, info, base_reward):
     """Verifies if base environment terminates, custom_done=False does not undo it."""
     base_env = DummyDmEnv()
     reward_code = """
-def compute_reward(env, state, action, next_state, done, info, base_reward):
-  return base_reward, False
+def compute_reward(env, state, action, next_state, done, info):
+  return 0.0, False
 """
     wrapped = reward_wrapper.EvolvedRewardWrapper(base_env, reward_code)
     wrapped.reset()
@@ -287,8 +273,8 @@ def compute_reward(env, state, action, next_state, done, info, base_reward):
   def test_ignores_base_termination_when_set(self):
     """Verifies an episode only ends when the evolved reward says so."""
     reward_code = """
-def compute_reward(env, state, action, next_state, done, info, base_reward):
-  return base_reward
+def compute_reward(env, state, action, next_state, done, info):
+  return 1.0
 """
     wrapped = reward_wrapper.EvolvedRewardWrapper(
         AlwaysTerminatingBraxDmEnv(), reward_code, ignore_base_termination=True
@@ -304,7 +290,7 @@ def compute_reward(env, state, action, next_state, done, info, base_reward):
   def test_ignoring_base_termination_still_ends_on_custom_done(self):
     """Verifies an episode ends when the evolved reward returns done."""
     reward_code = """
-def compute_reward(env, state, action, next_state, done, info, base_reward):
+def compute_reward(env, state, action, next_state, done, info):
   return 2.0, next_state[0] > 1.2
 """
     wrapped = reward_wrapper.EvolvedRewardWrapper(
@@ -323,8 +309,8 @@ def compute_reward(env, state, action, next_state, done, info, base_reward):
   def test_ends_episodes_at_same_step_as_brax_wrapper(self):
     """Verifies evaluation and Brax training end episodes at the same step."""
     reward_code = """
-def compute_reward(env, state, action, next_state, done, info, base_reward):
-  return base_reward, next_state[0] > 1.2
+def compute_reward(env, state, action, next_state, done, info):
+  return 0.0, next_state[0] > 1.2
 """
     # AlwaysTerminatingBraxDmEnv's base task terminates on every step, and the
     # evolved reward ends the episode from the third step on.
@@ -354,8 +340,8 @@ def compute_reward(env, state, action, next_state, done, info, base_reward):
     """Verifies RewardCompilationError is raised for invalid Python syntax."""
     base_env = DummyDmEnv()
     broken_code = """
-def compute_reward(env, state, action, next_state, done, info, base_reward):
-  return base_reward +
+def compute_reward(env, state, action, next_state, done, info):
+  return 0.0 +
 """
     with self.assertRaises(reward_wrapper.RewardCompilationError):
       reward_wrapper.EvolvedRewardWrapper(base_env, broken_code)
@@ -371,26 +357,26 @@ def other_function():
       reward_wrapper.EvolvedRewardWrapper(base_env, code_without_fn)
     self.assertIn("compute_reward", str(ctx.exception))
 
-  def test_runtime_exception_falls_back_to_base_reward(self):
-    """Verifies runtime errors in LLM reward code are caught and fallback to base reward."""
+  def test_runtime_exception_falls_back_to_zero_reward(self):
+    """Verifies that runtime errors in reward code are caught."""
     base_env = DummyDmEnv()
     buggy_code = """
-def compute_reward(env, state, action, next_state, done, info, base_reward):
+def compute_reward(env, state, action, next_state, done, info):
   # Divide by zero to trigger runtime exception
   return 1.0 / 0.0
 """
     wrapped = reward_wrapper.EvolvedRewardWrapper(base_env, buggy_code)
     wrapped.reset()
-    # Must not raise an exception; should log and fall back to base_reward (1.0)
+    # Must not raise an exception; should log and fall back to 0.0.
     ts = wrapped.step(0)
-    self.assertEqual(ts.reward, 1.0)
+    self.assertEqual(ts.reward, 0.0)
 
   def test_spec_and_attribute_delegation(self):
     """Verifies action/observation specs and attributes are properly delegated."""
     base_env = DummyDmEnv()
     reward_code = """
-def compute_reward(env, state, action, next_state, done, info, base_reward):
-  return base_reward
+def compute_reward(env, state, action, next_state, done, info):
+  return 0.0
 """
     wrapped = reward_wrapper.EvolvedRewardWrapper(base_env, reward_code)
     self.assertEqual(wrapped.action_spec().shape, base_env.action_spec().shape)
@@ -402,8 +388,8 @@ def compute_reward(env, state, action, next_state, done, info, base_reward):
     """Verifies to_brax_env converts underlying BraxEnv to BraxEvolvedRewardWrapper."""
     brax_dm = DummyBraxDmEnv()
     reward_code = """
-def compute_reward(env, state, action, next_state, done, info, base_reward):
-  return base_reward + 1.0
+def compute_reward(env, state, action, next_state, done, info):
+  return 1.0
 """
     wrapped = reward_wrapper.EvolvedRewardWrapper(brax_dm, reward_code)
     brax_wrapped = wrapped.to_brax_env()
@@ -413,8 +399,8 @@ def compute_reward(env, state, action, next_state, done, info, base_reward):
     """Verifies to_brax_env raises NotImplementedError if env does not implement BraxEnv."""
     non_brax = DummyDmEnv()
     reward_code = """
-def compute_reward(env, state, action, next_state, done, info, base_reward):
-  return base_reward
+def compute_reward(env, state, action, next_state, done, info):
+  return 0.0
 """
     wrapped = reward_wrapper.EvolvedRewardWrapper(non_brax, reward_code)
     with self.assertRaises(NotImplementedError):
@@ -444,8 +430,8 @@ class BraxEvolvedRewardWrapperTest(absltest.TestCase):
     # Verify reward_fn was invoked exactly once with expected arguments
     mock_reward_fn.assert_called_once()
     args, _ = mock_reward_fn.call_args
-    # signature: (env, prev_obs, action, obs, done, info, base_reward)
-    self.assertLen(args, 7)
+    # signature: (env, prev_obs, action, obs, done, info)
+    self.assertLen(args, 6)
     self.assertIs(args[0], wrapped)
     np.testing.assert_allclose(args[1], state.obs)  # prev_obs
     np.testing.assert_allclose(args[2], action)  # action
@@ -454,9 +440,9 @@ class BraxEvolvedRewardWrapperTest(absltest.TestCase):
   def test_brax_wrapper_scalar_reward_replacement(self):
     """Verifies replacing base reward with a computed JAX reward."""
 
-    def custom_reward_fn(env, prev_obs, action, obs, done, info, base_reward):
+    def custom_reward_fn(env, prev_obs, action, obs, done, info):
       del env, prev_obs, action, done, info
-      return base_reward + jnp.sum(obs) * 2.0
+      return 1.0 + jnp.sum(obs) * 2.0
 
     wrapped = reward_wrapper.BraxEvolvedRewardWrapper(
         self.base_env, custom_reward_fn
@@ -469,7 +455,7 @@ class BraxEvolvedRewardWrapperTest(absltest.TestCase):
 
     # In DummyBraxEnv: obs = state.obs + sum(action)*0.1 + 0.5
     # = 0 + 0.2 + 0.5 = 0.7 for 4 dims.
-    # base_reward is 1.0
+    # constant term is 1.0
     # expected = 1.0 + (0.7 * 4) * 2.0 = 1.0 + 5.6 = 6.6
     expected_reward = 1.0 + float(jnp.sum(next_state.obs)) * 2.0
     self.assertAlmostEqual(float(next_state.reward), expected_reward, places=5)
@@ -477,9 +463,9 @@ class BraxEvolvedRewardWrapperTest(absltest.TestCase):
   def test_brax_wrapper_tuple_return_custom_done(self):
     """Verifies (reward, custom_done) updates both reward and done in Brax State."""
 
-    def custom_reward_fn(env, prev_obs, action, obs, done, info, base_reward):
+    def custom_reward_fn(env, prev_obs, action, obs, done, info):
       del env, prev_obs, action, obs, done, info
-      return base_reward + 3.0, jnp.array(True)
+      return 4.0, jnp.array(True)
 
     wrapped = reward_wrapper.BraxEvolvedRewardWrapper(
         self.base_env, custom_reward_fn
@@ -496,9 +482,9 @@ class BraxEvolvedRewardWrapperTest(absltest.TestCase):
   def test_brax_wrapper_tuple_return_not_done(self):
     """Verifies custom_done=False keeps done at 0.0 when base env is not done."""
 
-    def custom_reward_fn(env, prev_obs, action, obs, done, info, base_reward):
+    def custom_reward_fn(env, prev_obs, action, obs, done, info):
       del env, prev_obs, action, obs, done, info
-      return base_reward + 3.0, jnp.array(False)
+      return 4.0, jnp.array(False)
 
     wrapped = reward_wrapper.BraxEvolvedRewardWrapper(
         self.base_env, custom_reward_fn
@@ -525,8 +511,8 @@ class BraxEvolvedRewardWrapperTest(absltest.TestCase):
 
     base_env = TerminatingBraxEnv()
 
-    def custom_reward_fn(env, prev_obs, action, obs, done, info, base_reward):
-      del env, prev_obs, action, obs, done, info, base_reward
+    def custom_reward_fn(env, prev_obs, action, obs, done, info):
+      del env, prev_obs, action, obs, done, info
       return 10.0, jnp.array(False)
 
     wrapped = reward_wrapper.BraxEvolvedRewardWrapper(
@@ -541,7 +527,7 @@ class BraxEvolvedRewardWrapperTest(absltest.TestCase):
   def test_brax_wrapper_unjitted_runtime_exception_raises_reward_error(self):
     """Verifies unjitted errors in reward_fn are raised as RewardError."""
 
-    def broken_reward_fn(env, prev_obs, action, obs, done, info, base_reward):
+    def broken_reward_fn(env, prev_obs, action, obs, done, info):
       raise ValueError("Simulated failure in reward calculation")
 
     wrapped = reward_wrapper.BraxEvolvedRewardWrapper(
@@ -567,12 +553,12 @@ class BraxEvolvedRewardWrapperJitTest(absltest.TestCase):
   def test_jax_jit_compilation_with_jax_reward_function(self):
     """Verifies that a JAX-compatible reward function successfully JIT-compiles."""
 
-    def jax_reward_fn(env, prev_obs, action, obs, done, info, base_reward):
+    def jax_reward_fn(env, prev_obs, action, obs, done, info):
       del env, done, info
       # Pure JAX operations: dot products, sums, arithmetic
       movement = jnp.sum(obs - prev_obs)
       action_cost = 0.05 * jnp.sum(jnp.square(action))
-      return base_reward + movement - action_cost
+      return 1.0 + movement - action_cost
 
     wrapped = reward_wrapper.BraxEvolvedRewardWrapper(
         self.base_env, jax_reward_fn
@@ -593,7 +579,7 @@ class BraxEvolvedRewardWrapperJitTest(absltest.TestCase):
     # action sum = 0.0 -> obs = [0.5, 0.5, 0.5, 0.5]
     # movement = sum([0.5, 0.5, 0.5, 0.5]) = 2.0
     # action_cost = 0.05 * (0.25 + 0.25) = 0.025
-    # base_reward = 1.0
+    # constant term = 1.0
     # expected = 1.0 + 2.0 - 0.025 = 2.975
     expected_reward = 1.0 + 2.0 - 0.025
     self.assertAlmostEqual(float(next_state.reward), expected_reward, places=4)
@@ -605,13 +591,11 @@ class BraxEvolvedRewardWrapperJitTest(absltest.TestCase):
   def test_jax_jit_compilation_with_custom_done(self):
     """Verifies that JAX JIT handles custom boolean condition for termination."""
 
-    def jax_reward_fn_with_done(
-        env, prev_obs, action, obs, done, info, base_reward
-    ):
+    def jax_reward_fn_with_done(env, prev_obs, action, obs, done, info):
       del env, prev_obs, action, done, info
       # Early termination condition using JAX boolean array
       custom_done = obs[0] > 1.0
-      return base_reward + 2.0, custom_done
+      return 3.0, custom_done
 
     wrapped = reward_wrapper.BraxEvolvedRewardWrapper(
         self.base_env, jax_reward_fn_with_done
@@ -639,9 +623,9 @@ class BraxEvolvedRewardWrapperJitTest(absltest.TestCase):
   def test_jax_vmap_vectorized_execution(self):
     """Verifies that BraxEvolvedRewardWrapper can be vectorized with jax.vmap."""
 
-    def custom_reward_fn(env, prev_obs, action, obs, done, info, base_reward):
+    def custom_reward_fn(env, prev_obs, action, obs, done, info):
       del env, prev_obs, done, info
-      return base_reward + jnp.sum(obs) + jnp.sum(action)
+      return jnp.sum(obs) + jnp.sum(action)
 
     wrapped = reward_wrapper.BraxEvolvedRewardWrapper(
         self.base_env, custom_reward_fn
@@ -683,10 +667,8 @@ class FailureModesAndDiagnosticsTest(absltest.TestCase):
       instructs using `jnp.where` instead of Python `if`.
     """
 
-    def bad_reward_fn_with_python_if(
-        env, prev_obs, action, obs, done, info, base_reward
-    ):
-      del env, prev_obs, action, done, info, base_reward
+    def bad_reward_fn_with_python_if(env, prev_obs, action, obs, done, info):
+      del env, prev_obs, action, done, info
       # Direct Python boolean evaluation of a JAX tracer raises
       # TracerBoolConversionError
       if obs[0] > 0.0:
@@ -696,7 +678,7 @@ class FailureModesAndDiagnosticsTest(absltest.TestCase):
     # Verify the exact error JAX produces when an LLM uses Python if on arrays
     with self.assertRaises(jax.errors.TracerBoolConversionError) as ctx:
       jax.jit(bad_reward_fn_with_python_if)(
-          None, None, None, jnp.array([1.0]), None, None, 0.0
+          None, None, None, jnp.array([1.0]), None, None
       )
     self.assertIn("TracerBoolConversionError", type(ctx.exception).__name__)
 
@@ -708,8 +690,8 @@ class FailureModesAndDiagnosticsTest(absltest.TestCase):
     is re-raised as a `RewardError`.
     """
 
-    def bad_reward_fn(env, prev_obs, action, obs, done, info, base_reward):
-      del env, prev_obs, action, done, info, base_reward
+    def bad_reward_fn(env, prev_obs, action, obs, done, info):
+      del env, prev_obs, action, done, info
       if obs[0] > 0.0:  # Triggers TracerBoolConversionError during JAX tracing
         return 10.0
       return 0.0
@@ -738,8 +720,8 @@ class FailureModesAndDiagnosticsTest(absltest.TestCase):
     `obs[0] = 1.0`) -> raised as a RewardError.
     """
 
-    def bad_mutation_fn(env, prev_obs, action, obs, done, info, base_reward):
-      del env, prev_obs, action, done, info, base_reward
+    def bad_mutation_fn(env, prev_obs, action, obs, done, info):
+      del env, prev_obs, action, done, info
       obs[0] = 1.0  # JAX arrays are immutable! Raises TypeError
       return 10.0
 
@@ -765,8 +747,8 @@ class FailureModesAndDiagnosticsTest(absltest.TestCase):
     str) -> JAX JIT raises TypeError on PyTree compilation.
     """
 
-    def string_reward_fn(env, prev_obs, action, obs, done, info, base_reward):
-      del env, prev_obs, action, obs, done, info, base_reward
+    def string_reward_fn(env, prev_obs, action, obs, done, info):
+      del env, prev_obs, action, obs, done, info
       return "invalid_string_reward"
 
     wrapped = reward_wrapper.BraxEvolvedRewardWrapper(
@@ -791,7 +773,7 @@ class EvolvedRewardWrapperNonFiniteTest(parameterized.TestCase):
   )
   def test_non_finite_reward_ends_episode_with_zero_reward(self, expression):
     reward_code = f"""
-def compute_reward(env, state, action, next_state, done, info, base_reward):
+def compute_reward(env, state, action, next_state, done, info):
   return {expression}
 """
     wrapped = reward_wrapper.EvolvedRewardWrapper(DummyDmEnv(), reward_code)
@@ -806,7 +788,7 @@ def compute_reward(env, state, action, next_state, done, info, base_reward):
 
   def test_non_finite_observation_ends_episode_with_finite_values(self):
     reward_code = """
-def compute_reward(env, state, action, next_state, done, info, base_reward):
+def compute_reward(env, state, action, next_state, done, info):
   return next_state[0]
 """
     wrapped = reward_wrapper.EvolvedRewardWrapper(
@@ -822,7 +804,7 @@ def compute_reward(env, state, action, next_state, done, info, base_reward):
 
   def test_pure_python_environment(self):
     reward_code = """
-def compute_reward(env, state, action, next_state, done, info, base_reward):
+def compute_reward(env, state, action, next_state, done, info):
   return float("nan") if next_state == 4 else 1.0
 """
     wrapped = reward_wrapper.EvolvedRewardWrapper(DiscreteDmEnv(), reward_code)
@@ -847,8 +829,8 @@ class BraxEvolvedRewardWrapperNonFiniteTest(parameterized.TestCase):
       ("negative_infinity", -jnp.inf),
   )
   def test_non_finite_reward_ends_episode_with_zero_reward(self, bad_reward):
-    def reward_fn(env, prev_obs, action, obs, done, info, base_reward):
-      del env, prev_obs, action, obs, done, info, base_reward
+    def reward_fn(env, prev_obs, action, obs, done, info):
+      del env, prev_obs, action, obs, done, info
       return jnp.float32(bad_reward), jnp.array(False)
 
     wrapped = reward_wrapper.BraxEvolvedRewardWrapper(DummyBraxEnv(), reward_fn)
@@ -861,8 +843,8 @@ class BraxEvolvedRewardWrapperNonFiniteTest(parameterized.TestCase):
     self.assertEqual(_non_finite_terminations(next_state), 1.0)
 
   def test_non_finite_observation_ends_episode_with_finite_values(self):
-    def reward_fn(env, prev_obs, action, obs, done, info, base_reward):
-      del env, prev_obs, action, done, info, base_reward
+    def reward_fn(env, prev_obs, action, obs, done, info):
+      del env, prev_obs, action, done, info
       return jnp.sum(obs)
 
     wrapped = reward_wrapper.BraxEvolvedRewardWrapper(
@@ -878,9 +860,9 @@ class BraxEvolvedRewardWrapperNonFiniteTest(parameterized.TestCase):
     self.assertEqual(_non_finite_terminations(next_state), 1.0)
 
   def test_finite_transition_is_unchanged(self):
-    def reward_fn(env, prev_obs, action, obs, done, info, base_reward):
+    def reward_fn(env, prev_obs, action, obs, done, info):
       del env, prev_obs, action, obs, done, info
-      return base_reward + 2.0
+      return 3.0
 
     wrapped = reward_wrapper.BraxEvolvedRewardWrapper(DummyBraxEnv(), reward_fn)
     state = wrapped.reset(jax.random.PRNGKey(0))
@@ -893,8 +875,8 @@ class BraxEvolvedRewardWrapperNonFiniteTest(parameterized.TestCase):
     self.assertEqual(_non_finite_terminations(next_state), 0.0)
 
   def test_only_ends_episodes_with_non_finite_values_in_batch(self):
-    def reward_fn(env, prev_obs, action, obs, done, info, base_reward):
-      del env, prev_obs, action, done, info, base_reward
+    def reward_fn(env, prev_obs, action, obs, done, info):
+      del env, prev_obs, action, done, info
       return jnp.where(obs[0] > 0.6, jnp.nan, 1.0)
 
     wrapped = reward_wrapper.BraxEvolvedRewardWrapper(DummyBraxEnv(), reward_fn)
@@ -913,9 +895,9 @@ class BraxEvolvedRewardWrapperNonFiniteTest(parameterized.TestCase):
   def test_reset_and_step_states_can_be_scanned(self):
     # Brax carries states through `jax.lax.scan`, which requires `reset` and
     # `step` to return states of the same structure and dtypes.
-    def reward_fn(env, prev_obs, action, obs, done, info, base_reward):
+    def reward_fn(env, prev_obs, action, obs, done, info):
       del env, prev_obs, action, obs, done, info
-      return base_reward, jnp.array(False)
+      return 0.0, jnp.array(False)
 
     wrapped = reward_wrapper.BraxEvolvedRewardWrapper(DummyBraxEnv(), reward_fn)
 
@@ -943,10 +925,10 @@ class StressTestDummyRewardFunctionsTest(parameterized.TestCase):
           """
 import jax.numpy as jnp
 
-def compute_reward(env, state, action, next_state, done, info, base_reward):
+def compute_reward(env, state, action, next_state, done, info):
   # Potential-based shaping: negative norm of next observation
   dist = jnp.linalg.norm(next_state)
-  return base_reward - 0.1 * dist
+  return 1.0 - 0.1 * dist
 """,
       ),
       (
@@ -954,11 +936,11 @@ def compute_reward(env, state, action, next_state, done, info, base_reward):
           """
 import jax.numpy as jnp
 
-def compute_reward(env, state, action, next_state, done, info, base_reward):
+def compute_reward(env, state, action, next_state, done, info):
   # Gaussian-style proximity to a target
   target = jnp.array([0.5, 0.5, 0.5, 0.5])
   error = jnp.sum(jnp.square(next_state - target))
-  return base_reward + jnp.exp(-error)
+  return 1.0 + jnp.exp(-error)
 """,
       ),
       (
@@ -966,11 +948,11 @@ def compute_reward(env, state, action, next_state, done, info, base_reward):
           """
 import jax.numpy as jnp
 
-def compute_reward(env, state, action, next_state, done, info, base_reward):
+def compute_reward(env, state, action, next_state, done, info):
   # Action magnitude penalty with clipping
   clipped_act = jnp.clip(action, -1.0, 1.0)
   action_penalty = 0.05 * jnp.sum(jnp.square(clipped_act))
-  return base_reward - action_penalty
+  return 1.0 - action_penalty
 """,
       ),
       (
@@ -978,11 +960,11 @@ def compute_reward(env, state, action, next_state, done, info, base_reward):
           """
 import jax.numpy as jnp
 
-def compute_reward(env, state, action, next_state, done, info, base_reward):
+def compute_reward(env, state, action, next_state, done, info):
   # The CORRECT way to write conditionals for JAX JIT
   is_positive = next_state[0] > 0.0
   bonus = jnp.where(is_positive, 2.0, -1.0)
-  return base_reward + bonus
+  return 1.0 + bonus
 """,
       ),
       (
@@ -990,11 +972,11 @@ def compute_reward(env, state, action, next_state, done, info, base_reward):
           """
 import jax.numpy as jnp
 
-def compute_reward(env, state, action, next_state, done, info, base_reward):
+def compute_reward(env, state, action, next_state, done, info):
   # Velocity / progress reward
   dt = 0.02
   velocity = (next_state[0] - state[0]) / dt
-  return base_reward + 0.1 * velocity
+  return 1.0 + 0.1 * velocity
 """,
       ),
       (
@@ -1002,11 +984,11 @@ def compute_reward(env, state, action, next_state, done, info, base_reward):
           """
 import jax.numpy as jnp
 
-def compute_reward(env, state, action, next_state, done, info, base_reward):
+def compute_reward(env, state, action, next_state, done, info):
   # Trigonometric stability reward
   upright = jnp.cos(next_state[0])
   spin = jnp.sin(next_state[1])
-  return base_reward + upright - 0.2 * jnp.abs(spin)
+  return 1.0 + upright - 0.2 * jnp.abs(spin)
 """,
       ),
       (
@@ -1014,10 +996,10 @@ def compute_reward(env, state, action, next_state, done, info, base_reward):
           """
 import jax.numpy as jnp
 
-def compute_reward(env, state, action, next_state, done, info, base_reward):
+def compute_reward(env, state, action, next_state, done, info):
   # Reward with dynamic termination threshold
   unstable = jnp.abs(next_state[0]) > 2.0
-  return base_reward + 1.0, unstable
+  return 2.0, unstable
 """,
       ),
   )
