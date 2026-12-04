@@ -141,6 +141,30 @@ class _IllegalBootstrapEnv(dm_env.Environment):
     return specs.DiscreteArray(num_values=2, dtype=np.int64)
 
 
+class _RecordingEnv(dm_env.Environment):
+  """Single-state environment that never terminates and records its actions."""
+
+  def __init__(self):
+    self.actions: list[int] = []
+
+  @override
+  def reset(self) -> dm_env.TimeStep:
+    return dm_env.restart(np.int64(0))
+
+  @override
+  def step(self, action: Any) -> dm_env.TimeStep:
+    self.actions.append(int(action))
+    return dm_env.transition(reward=0.0, observation=np.int64(0))
+
+  @override
+  def observation_spec(self) -> specs.DiscreteArray:
+    return specs.DiscreteArray(num_values=2, dtype=np.int64)
+
+  @override
+  def action_spec(self) -> specs.DiscreteArray:
+    return specs.DiscreteArray(num_values=4, dtype=np.int64)
+
+
 class QLearningInterfaceTest(absltest.TestCase):
 
   def test_unmasked_training_takes_illegal_actions(self):
@@ -401,6 +425,139 @@ class QLearningMetaPolicyTest(absltest.TestCase):
     # episodes, 3 in-training evaluations and 1 final evaluation of 5 episodes.
     self.assertEqual(illegal_action_counts[False], 2 * (20 + 4 * 5))
     self.assertEqual(illegal_action_counts[True], 0)
+
+
+class QLearningSharedSubPoliciesTest(absltest.TestCase):
+
+  def setUp(self):
+    super().setUp()
+    np.random.seed(0)
+    temp_dir = self.create_tempdir().full_path
+    sub_model_config = policy_lib.ModelConfig(num_states=2, num_actions=4)
+    sub_paths = []
+    # Sub-policies 0 and 1 always pick primitive action 1; sub-policy 2 picks 3.
+    for idx, action_idx in enumerate([1, 1, 3]):
+      sub_policy = tabular.TabularPolicy(sub_model_config)
+      sub_policy.q_table[:, action_idx] = 5.0
+      sub_path = os.path.join(temp_dir, f"sub_{idx}")
+      sub_policy.save(sub_path)
+      sub_paths.append(sub_path)
+    self.meta_config = (
+        policy_lib.MetaModelConfig(policy_config=sub_model_config)
+        .with_sub_policy_paths(sub_paths)
+        .apply_environment_spec(
+            observations=specs.DiscreteArray(num_values=2, dtype=np.int64),
+            actions=specs.DiscreteArray(num_values=4, dtype=np.int64),
+        )
+    )
+    # Always explores; with these rates a visited value equals the last reward.
+    self.config = training_interface.TrainingInterfaceConfig(
+        num_episodes=1,
+        max_steps=3000,
+        num_eval_episodes=1,
+        max_eval_steps=1,
+        epsilon_start=1.0,
+        epsilon_min=1.0,
+        learning_rate=1.0,
+        discount_factor=0.0,
+    )
+
+  def _explored_action_frequencies(
+      self, share_equivalent_sub_policies: bool
+  ) -> np.ndarray:
+    """Returns how often exploration took each primitive action."""
+    envs = []
+
+    def env_factory(seed: int, playground: bool) -> _RecordingEnv:
+      del seed, playground
+      envs.append(_RecordingEnv())
+      return envs[-1]
+
+    interface = qlearning.QLearningInterface(
+        dataclasses.replace(
+            self.config,
+            share_equivalent_sub_policies=share_equivalent_sub_policies,
+        )
+    )
+    interface.train(env_factory, tabular.TabularMetaPolicy(self.meta_config))
+    # The first environment created is the one trained on.
+    return np.bincount(envs[0].actions, minlength=4) / len(envs[0].actions)
+
+  def test_exploration_is_uniform_over_sub_policies_by_default(self):
+    frequencies = self._explored_action_frequencies(False)
+
+    # Two of the three sub-policies pick action 1.
+    np.testing.assert_allclose(frequencies, [0, 2 / 3, 0, 1 / 3], atol=0.05)
+
+  def test_shared_exploration_is_uniform_over_primitive_actions(self):
+    frequencies = self._explored_action_frequencies(True)
+
+    np.testing.assert_allclose(frequencies, [0, 0.5, 0, 0.5], atol=0.05)
+
+  def test_update_changes_only_the_chosen_sub_policy_by_default(self):
+    meta_policy = tabular.TabularMetaPolicy(self.meta_config)
+    interface = qlearning.QLearningInterface(self.config)
+
+    interface.train(lambda seed, playground: _TwoStageRoutingEnv(), meta_policy)
+
+    # One step was taken in each state, so one value changed in each state.
+    np.testing.assert_array_equal(
+        np.count_nonzero(meta_policy.q_table, axis=1), [1, 1]
+    )
+
+  def test_shared_update_changes_all_equivalent_sub_policies(self):
+    meta_policy = tabular.TabularMetaPolicy(self.meta_config)
+    interface = qlearning.QLearningInterface(
+        dataclasses.replace(
+            self.config, num_episodes=1, share_equivalent_sub_policies=True
+        )
+    )
+    env_factory = lambda seed, playground: _TwoStageRoutingEnv()
+
+    interface.train(env_factory, meta_policy)
+    q_table_after_one_episode = meta_policy.q_table.copy()
+    interface = qlearning.QLearningInterface(
+        dataclasses.replace(
+            self.config, num_episodes=30, share_equivalent_sub_policies=True
+        )
+    )
+    interface.train(env_factory, meta_policy)
+
+    # After one step per state, sub-policies 0 and 1 changed together or not at
+    # all: either they were chosen (2 values changed) or sub-policy 2 was (1).
+    np.testing.assert_array_equal(
+        q_table_after_one_episode[:, 0], q_table_after_one_episode[:, 1]
+    )
+    for state in range(2):
+      num_changed = np.count_nonzero(q_table_after_one_episode[state])
+      chose_shared = q_table_after_one_episode[state, 0] != 0.0
+      self.assertEqual(num_changed, 2 if chose_shared else 1)
+    # Action 1 is rewarded in state 0 and action 3 in state 1.
+    np.testing.assert_array_equal(
+        meta_policy.q_table, [[1.0, 1.0, -1.0], [-1.0, -1.0, 1.0]]
+    )
+
+  def test_sharing_leaves_policy_without_sub_policies_unchanged(self):
+    config = training_interface.TrainingInterfaceConfig(
+        num_episodes=50, max_steps=5, num_eval_episodes=1, log_every=1000
+    )
+    q_tables = {}
+    for share_equivalent_sub_policies in (False, True):
+      np.random.seed(0)
+      policy = tabular.TabularPolicy(
+          policy_lib.ModelConfig(num_states=2, num_actions=4)
+      )
+      interface = qlearning.QLearningInterface(
+          dataclasses.replace(
+              config,
+              share_equivalent_sub_policies=share_equivalent_sub_policies,
+          )
+      )
+      interface.train(lambda seed, playground: _TwoStageRoutingEnv(), policy)
+      q_tables[share_equivalent_sub_policies] = policy.q_table
+
+    self.assertGreater(np.count_nonzero(q_tables[False]), 0)
+    np.testing.assert_array_equal(q_tables[True], q_tables[False])
 
 
 if __name__ == "__main__":

@@ -301,6 +301,39 @@ class MetaPolicyEnvWrapper(
     self._current_state = timestep.observation
     return timestep
 
+  def equivalent_actions(self) -> list[np.ndarray]:
+    """Groups the sub-policy indices by the primitive action they lead to.
+
+    Sub-policies that pick the same primitive action in the current state are
+    interchangeable choices for the router: stepping with any of them produces
+    the same transition. With `mask_illegal_actions`, the primitive actions are
+    the legal ones the sub-policies are restricted to in `step()`.
+
+    Returns:
+      Arrays of sub-policy indices that partition `[0, nb_policies)`. Each array
+      is sorted and holds the indices that pick one primitive action. The arrays
+      are ordered by their first index.
+    """
+    if self._current_state is None:
+      raise RuntimeError(
+          "MetaPolicyEnvWrapper.equivalent_actions() called before reset()."
+      )
+    legal_actions = None
+    if self._mask_illegal_actions:
+      legal_actions = self._legal_actions()
+    groups: dict[bytes, list[int]] = {}
+    for meta_action in range(self._meta_policy.config.nb_policies):
+      primitive_action = self._meta_policy.get_primitive_action(
+          self._current_state,
+          meta_action,
+          exploit=True,
+          legal_actions=legal_actions,
+      )
+      groups.setdefault(np.asarray(primitive_action).tobytes(), []).append(
+          meta_action
+      )
+    return [np.array(group) for group in groups.values()]
+
   def _legal_actions(self) -> np.ndarray | None:
     """Returns the legal-action mask of the underlying environment, if any.
 

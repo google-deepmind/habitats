@@ -311,6 +311,38 @@ class MetaPolicyEnvWrapperMaskingTest(absltest.TestCase):
     # The environment reports no legal actions, so nothing is restricted.
     self.assertEqual(env.actions, [1, 3])
 
+  def test_equivalent_actions_separates_distinct_primitive_actions(self):
+    env = _FixedMaskEnv([False, False, True, False])
+    wrapped = self.meta_policy.wrap_env(env)
+    wrapped.reset()
+
+    groups = wrapped.equivalent_actions()
+
+    # Unmasked, the sub-policies pick their favorites: actions 1 and 3.
+    self.assertLen(groups, 2)
+    np.testing.assert_array_equal(groups[0], [0])
+    np.testing.assert_array_equal(groups[1], [1])
+
+  def test_equivalent_actions_groups_same_legal_primitive_action(self):
+    env = _FixedMaskEnv([False, False, True, False])
+    wrapped = self.meta_policy.wrap_env(env, mask_illegal_actions=True)
+    wrapped.reset()
+
+    groups = wrapped.equivalent_actions()
+    wrapped.step(0)
+    wrapped.step(1)
+
+    # Only action 2 is legal, so both sub-policies lead to the same step.
+    self.assertLen(groups, 1)
+    np.testing.assert_array_equal(groups[0], [0, 1])
+    self.assertEqual(env.actions, [2, 2])
+
+  def test_equivalent_actions_before_reset_raises(self):
+    wrapped = self.meta_policy.wrap_env(_NoMaskEnv())
+
+    with self.assertRaises(RuntimeError):
+      wrapped.equivalent_actions()
+
 
 if __name__ == "__main__":
   absltest.main()
