@@ -17,6 +17,7 @@
 
 import dataclasses
 import json
+import math
 from typing import Any
 
 from habitats.config import training
@@ -58,6 +59,41 @@ class EvolutionAlgorithmConfig:
 
   # Gemini model used by the mutator and offspring planner.
   llm_model: str = "gemini-4-hydrogen"
+
+  # Margin in normalized column fitness required for a newer agent to beat an
+  # earlier incumbent, or for any agent to beat the random baseline, in
+  # `select_survivors`. Defaults to 0.0 (exact comparison, preserving legacy
+  # behavior). Setting a small positive margin (e.g. 0.02) suppresses
+  # stochastic evaluation-noise knockouts.
+  selection_win_margin: float = 0.0
+  # Enables cost-aware subsumption ("two birds, one stone") in survivor
+  # selection: a lower-cost agent that matches a higher-cost survivor within
+  # `selection_win_margin` on every column where that survivor beats random
+  # replaces that survivor. Requires finite `AgentData.complexity_cost` on both
+  # agents. Disabled by default for backwards compatibility.
+  enable_cost_subsumption: bool = False
+  # Minimum complexity-cost reduction (`cost[survivor] - cost[candidate]`)
+  # required for cost-aware subsumption. When 0.0, any strictly lower cost
+  # (`cost[candidate] < cost[survivor]`) qualifies.
+  subsumption_cost_margin: float = 0.0
+
+  def __post_init__(self) -> None:
+    if (
+        not math.isfinite(self.selection_win_margin)
+        or self.selection_win_margin < 0.0
+    ):
+      raise ValueError(
+          "selection_win_margin must be finite and >= 0, got"
+          f" {self.selection_win_margin}."
+      )
+    if (
+        not math.isfinite(self.subsumption_cost_margin)
+        or self.subsumption_cost_margin < 0.0
+    ):
+      raise ValueError(
+          "subsumption_cost_margin must be finite and >= 0, got"
+          f" {self.subsumption_cost_margin}."
+      )
 
   @classmethod
   def from_dict(cls, data: dict[str, Any]) -> "EvolutionAlgorithmConfig":

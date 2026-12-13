@@ -41,6 +41,10 @@ class AgentData:
     embedding: The embedding of the agent's reward code.
     path: The path to the agent's checkpoint.
     parent_ids: A list of parent agent IDs from the previous generation.
+    complexity_cost: Optional scalar complexity/size cost for this agent's
+      policy or solution (lower is better; e.g., parameter count, code size, or
+      runtime cost). Used when cost-aware subsumption is enabled in survivor
+      selection.
   """
 
   id: str
@@ -56,6 +60,7 @@ class AgentData:
   embedding: list[float]
   path: str
   parent_ids: list[str] = dataclasses.field(default_factory=list)
+  complexity_cost: float | None = None
 
   @property
   def trained(self) -> bool:
