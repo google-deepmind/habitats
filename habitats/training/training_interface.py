@@ -196,6 +196,8 @@ class EvaluationOutput:
 
   episode_rewards: np.ndarray
   episode_lengths: np.ndarray
+  # Why evaluation failed, or None if it succeeded.
+  error: str | None = None
 
   @property
   def mean_reward(self) -> float:
@@ -204,6 +206,19 @@ class EvaluationOutput:
   @property
   def mean_length(self) -> float:
     return float(np.mean(self.episode_lengths))
+
+  @classmethod
+  def empty(cls) -> "EvaluationOutput":
+    """Returns an empty EvaluationOutput."""
+    return cls(
+        episode_rewards=np.array([]),
+        episode_lengths=np.array([]),
+    )
+
+  @classmethod
+  def failure(cls, error: str) -> "EvaluationOutput":
+    """Returns the output of an evaluation that failed because of `error`."""
+    return dataclasses.replace(cls.empty(), error=error)
 
 
 @dataclasses.dataclass(frozen=True, kw_only=True)

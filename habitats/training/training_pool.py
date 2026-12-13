@@ -100,6 +100,26 @@ class RandomEvaluationTask:
   reward_agent: types.AgentData
 
 
+@dataclasses.dataclass(frozen=True)
+class PreTrainingEvaluation:
+  """Pre-training evaluation results for candidate reward functions.
+
+  Attributes:
+    grid_scores: Mean rewards for `(incumbent_policy_id, candidate_reward_id)`
+      pairs that succeeded with finite rewards.
+    random_scores: Mean rewards for random-policy evaluations of each
+      `candidate_reward_id` that succeeded with a finite reward.
+    errors: Error messages for candidates whose pre-training evaluation failed
+      with an agent-level error or produced a non-finite reward.
+  """
+
+  grid_scores: dict[tuple[str, str], float] = dataclasses.field(
+      default_factory=dict
+  )
+  random_scores: dict[str, float] = dataclasses.field(default_factory=dict)
+  errors: dict[str, str] = dataclasses.field(default_factory=dict)
+
+
 class TrainingWorker:
   """A worker node providing TrainingInterface execution (local or remote)."""
 
@@ -193,7 +213,17 @@ class TrainingWorker:
       policy.load(policy_agent.path)
 
     env_factory = self._make_reward_env_factory(reward_agent.reward_code)
-    return interface.evaluate(env_factory, policy, policy_agent is None)
+    try:
+      return interface.evaluate(env_factory, policy, policy_agent is None)
+    except _AGENT_ERRORS as e:
+      logging.exception(
+          "Evaluation failed for reward agent %s (policy %s).",
+          reward_agent.id,
+          policy_agent.id if policy_agent else "random",
+      )
+      return training_interface.EvaluationOutput.failure(
+          f"{type(e).__name__}: {e}"
+      )
 
 
 @contextlib.contextmanager
@@ -218,6 +248,23 @@ def trace(label: str) -> Iterator[None]:
     logging.info(
         "Finish - Task: %s, Elapsed: %.2fs", label, time.monotonic() - start
     )
+
+
+def _extract_finite_reward(
+    out: training_interface.EvaluationOutput, label: str
+) -> tuple[float | None, str | None]:
+  """Extracts a finite mean reward or returns an error description."""
+  if out.error is not None:
+    return None, out.error
+  if out.episode_rewards.size == 0:
+    return None, f"EmptyEvaluationError: {label} returned no episode rewards."
+  mean_reward = out.mean_reward
+  if not np.isfinite(mean_reward):
+    return None, (
+        f"NonFiniteRewardError: {label} produced non-finite mean reward"
+        f" {mean_reward}."
+    )
+  return mean_reward, None
 
 
 class TrainingPool:
@@ -298,10 +345,122 @@ class TrainingPool:
 
     return trained_agents
 
+  def _evaluate_on_worker(
+      self,
+      reward_agent: types.AgentData,
+      policy_agent: types.AgentData | None = None,
+  ) -> training_interface.EvaluationOutput:
+    """Dispatches a single evaluation call to an idle worker."""
+    worker = self._idle_workers.get()
+    try:
+      return worker.evaluate(
+          reward_agent=reward_agent,
+          policy_agent=policy_agent,
+      )
+    finally:
+      self._idle_workers.put(worker)
+
+  def _run_candidate_random_evals(
+      self,
+      candidates: Mapping[str, types.AgentData],
+  ) -> tuple[dict[str, float], dict[str, str]]:
+    """Evaluates the random baseline policy on each candidate reward."""
+    random_scores: dict[str, float] = {}
+    errors: dict[str, str] = {}
+    futures = {
+        self._executor.submit(self._evaluate_on_worker, cand, None): cand_id
+        for cand_id, cand in candidates.items()
+    }
+    for future in concurrent.futures.as_completed(futures):
+      cand_id = futures[future]
+      score, err = _extract_finite_reward(
+          future.result(), f"random policy on {cand_id}"
+      )
+      if err is not None:
+        errors[cand_id] = err
+      elif score is not None:
+        random_scores[cand_id] = score
+    return random_scores, errors
+
+  def _run_candidate_incumbent_evals(
+      self,
+      candidates: Mapping[str, types.AgentData],
+      incumbents: Mapping[str, types.AgentData],
+  ) -> tuple[dict[tuple[str, str], float], dict[str, str]]:
+    """Evaluates all incumbent policies on each valid candidate reward."""
+    grid_scores: dict[tuple[str, str], float] = {}
+    errors: dict[str, str] = {}
+    futures: dict[
+        concurrent.futures.Future[training_interface.EvaluationOutput],
+        tuple[str, str],
+    ] = {}
+    for cand_id, cand in candidates.items():
+      for inc_id, inc in incumbents.items():
+        fut = self._executor.submit(self._evaluate_on_worker, cand, inc)
+        futures[fut] = (inc_id, cand_id)
+    for future in concurrent.futures.as_completed(futures):
+      inc_id, cand_id = futures[future]
+      score, err = _extract_finite_reward(
+          future.result(), f"policy {inc_id} on {cand_id}"
+      )
+      if err is not None:
+        errors.setdefault(cand_id, err)
+      elif score is not None:
+        grid_scores[(inc_id, cand_id)] = score
+    return grid_scores, errors
+
+  def evaluate_candidates(
+      self,
+      candidates: Mapping[str, types.AgentData],
+      incumbents: Mapping[str, types.AgentData],
+  ) -> PreTrainingEvaluation:
+    """Evaluates untrained candidates against random and incumbent policies.
+
+    Random baselines run first so broken or non-finite candidate rewards fail
+    fast without wasting incumbent evaluations. Successful evaluations are
+    returned so `evaluate_agents` can reuse them without re-running.
+
+    Args:
+      candidates: Untrained candidate agents keyed by ID.
+      incumbents: Already-trained surviving incumbent agents keyed by ID.
+
+    Returns:
+      A `PreTrainingEvaluation` with random scores, `(incumbent, candidate)`
+      scores, and per-candidate error messages.
+    """
+    if not candidates:
+      return PreTrainingEvaluation()
+
+    with trace(f"Pre-training gate evaluating {list(candidates.keys())}"):
+      random_scores, errors = self._run_candidate_random_evals(candidates)
+      valid_candidates = {
+          cid: cand for cid, cand in candidates.items() if cid not in errors
+      }
+      grid_scores, inc_errors = self._run_candidate_incumbent_evals(
+          valid_candidates, incumbents
+      )
+
+    for cand_id, err in inc_errors.items():
+      errors.setdefault(cand_id, err)
+    for cand_id in errors:
+      random_scores.pop(cand_id, None)
+    grid_scores = {
+        key: val for key, val in grid_scores.items() if key[1] not in errors
+    }
+
+    return PreTrainingEvaluation(
+        grid_scores=grid_scores,
+        random_scores=random_scores,
+        errors=errors,
+    )
+
   def evaluate_agents(
       self,
       agents: Mapping[str, types.AgentData],
       prev_gen: types.GenerationData | None,
+      *,
+      precomputed_grid: Mapping[tuple[str, str], float] | None = None,
+      precomputed_random: Mapping[str, float] | None = None,
   ) -> tuple[np.ndarray, np.ndarray]:
     """Evaluates cross-reward matrix and random baselines in parallel."""
     agent_ids = list(agents.keys())
@@ -316,6 +475,8 @@ class TrainingPool:
         prev_gen=prev_gen,
         fitness_grid=fitness_grid,
         random_fitness=random_fitness,
+        precomputed_grid=precomputed_grid,
+        precomputed_random=precomputed_random,
     )
 
     logging.info(
@@ -344,8 +505,10 @@ class TrainingPool:
       prev_gen: types.GenerationData | None,
       fitness_grid: np.ndarray,
       random_fitness: np.ndarray,
+      precomputed_grid: Mapping[tuple[str, str], float] | None = None,
+      precomputed_random: Mapping[str, float] | None = None,
   ) -> tuple[list[GridEvaluationTask], list[RandomEvaluationTask]]:
-    """Identifies which grid cells must be computed vs reused from previous generation."""
+    """Identifies which grid cells must be computed vs reused from cache."""
     agent_ids = list(agents.keys())
     prev_agent_to_idx = (
         {aid: idx for idx, aid in enumerate(prev_gen.agents.keys())}
@@ -362,8 +525,6 @@ class TrainingPool:
     grid_tasks: list[GridEvaluationTask] = []
     for i, policy_id in enumerate(agent_ids):
       for j, reward_id in enumerate(agent_ids):
-        # Check if this exact (policy, reward) pair was already evaluated in
-        # prev_gen
         if (
             raw_grid
             and policy_id in prev_agent_to_idx
@@ -372,6 +533,11 @@ class TrainingPool:
           prev_i = prev_agent_to_idx[policy_id]
           prev_j = prev_agent_to_idx[reward_id]
           fitness_grid[i, j] = raw_grid[prev_i][prev_j]
+        elif (
+            precomputed_grid is not None
+            and (policy_id, reward_id) in precomputed_grid
+        ):
+          fitness_grid[i, j] = precomputed_grid[(policy_id, reward_id)]
         else:
           grid_tasks.append(
               GridEvaluationTask(
@@ -387,6 +553,8 @@ class TrainingPool:
       if raw_rand and agent_id in prev_agent_to_idx:
         prev_idx = prev_agent_to_idx[agent_id]
         random_fitness[i] = raw_rand[prev_idx]
+      elif precomputed_random is not None and agent_id in precomputed_random:
+        random_fitness[i] = precomputed_random[agent_id]
       else:
         random_tasks.append(
             RandomEvaluationTask(i=i, reward_agent=agents[agent_id])
@@ -403,26 +571,28 @@ class TrainingPool:
     """Dispatches evaluation tasks to idle workers and records results."""
 
     def _run_grid_task(task: GridEvaluationTask) -> tuple[int, int, float]:
-      worker = self._idle_workers.get()
-      try:
-        out = worker.evaluate(
-            reward_agent=task.reward_agent,
-            policy_agent=task.policy_agent,
+      out = self._evaluate_on_worker(
+          reward_agent=task.reward_agent,
+          policy_agent=task.policy_agent,
+      )
+      if out.error is not None:
+        raise RuntimeError(
+            f"Evaluation failed for reward {task.reward_agent.id} with policy"
+            f" {task.policy_agent.id}: {out.error}"
         )
-        return task.i, task.j, out.mean_reward
-      finally:
-        self._idle_workers.put(worker)
+      return task.i, task.j, out.mean_reward
 
     def _run_random_task(task: RandomEvaluationTask) -> tuple[int, float]:
-      worker = self._idle_workers.get()
-      try:
-        out = worker.evaluate(
-            reward_agent=task.reward_agent,
-            policy_agent=None,
+      out = self._evaluate_on_worker(
+          reward_agent=task.reward_agent,
+          policy_agent=None,
+      )
+      if out.error is not None:
+        raise RuntimeError(
+            f"Random evaluation failed for reward {task.reward_agent.id}:"
+            f" {out.error}"
         )
-        return task.i, out.mean_reward
-      finally:
-        self._idle_workers.put(worker)
+      return task.i, out.mean_reward
 
     grid_futures = [
         self._executor.submit(_run_grid_task, task) for task in grid_tasks

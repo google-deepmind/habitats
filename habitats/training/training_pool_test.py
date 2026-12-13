@@ -149,6 +149,32 @@ class TrainingPoolTest(absltest.TestCase):
     with self.assertRaisesRegex(OSError, "Disk full."):
       self._train_with_interface(failing_interface)
 
+  def test_worker_evaluate_returns_failure_when_reward_code_is_invalid(self):
+    worker = training_pool.TrainingWorker(self.training_config)
+    agent = _make_dummy_agent("agent_0", reward_code="def compute_reward(:")
+
+    eval_out = worker.evaluate(reward_agent=agent, policy_agent=None)
+
+    self.assertEqual(eval_out.episode_rewards.size, 0)
+    self.assertStartsWith(eval_out.error, "RewardCompilationError: ")
+
+  def test_worker_evaluate_raises_errors_not_caused_by_the_agent(self):
+    failing_interface = mock.create_autospec(
+        training_interface.TrainingInterface, instance=True
+    )
+    failing_interface.evaluate.side_effect = OSError("Disk full.")
+    worker = training_pool.TrainingWorker(self.training_config)
+
+    with mock.patch.object(
+        training_interface_registry,
+        "get",
+        return_value=mock.Mock(return_value=failing_interface),
+    ):
+      with self.assertRaisesRegex(OSError, "Disk full."):
+        worker.evaluate(
+            reward_agent=_make_dummy_agent("agent_0"), policy_agent=None
+        )
+
   def _train_with_interface(
       self, interface: training_interface.TrainingInterface
   ) -> training_interface.TrainingStatistics:
@@ -357,6 +383,84 @@ class TrainingPoolTest(absltest.TestCase):
     ).statistics()
     self.assertTrue(failed_stats.is_empty())
     self.assertEqual(failed_stats.error, "boom")
+
+  def test_pool_evaluate_candidates_fast_fails_and_reuses_cache(self):
+    calls: list[tuple[str, str | None]] = []
+
+    def fake_evaluate(reward_agent, policy_agent=None):
+      pol_id = policy_agent.id if policy_agent else None
+      calls.append((reward_agent.id, pol_id))
+      if reward_agent.id == "cand_broken":
+        return training_interface.EvaluationOutput.failure(
+            "RewardCompilationError: bad syntax"
+        )
+      if reward_agent.id == "cand_nan":
+        return training_interface.EvaluationOutput(
+            episode_rewards=np.array([np.nan]),
+            episode_lengths=np.array([1]),
+        )
+      if pol_id is None:
+        return training_interface.EvaluationOutput(
+            episode_rewards=np.array([1.5]),
+            episode_lengths=np.array([5]),
+        )
+      score = 4.0 if pol_id == "inc_0" else 9.0
+      return training_interface.EvaluationOutput(
+          episode_rewards=np.array([score]),
+          episode_lengths=np.array([5]),
+      )
+
+    mock_worker = mock.create_autospec(
+        training_pool.TrainingWorkerInterface, instance=True
+    )
+    mock_worker.evaluate.side_effect = fake_evaluate
+    pool = training_pool.TrainingPool([mock_worker])
+
+    inc_0 = _make_dummy_agent("inc_0", ckpt_path="/ckpt/inc_0")
+    cand_ok = _make_dummy_agent("cand_ok")
+    cand_broken = _make_dummy_agent("cand_broken")
+    cand_nan = _make_dummy_agent("cand_nan")
+
+    pre_eval = pool.evaluate_candidates(
+        candidates={
+            "cand_ok": cand_ok,
+            "cand_broken": cand_broken,
+            "cand_nan": cand_nan,
+        },
+        incumbents={"inc_0": inc_0},
+    )
+
+    self.assertEqual(pre_eval.random_scores, {"cand_ok": 1.5})
+    self.assertEqual(pre_eval.grid_scores, {("inc_0", "cand_ok"): 4.0})
+    self.assertIn("cand_broken", pre_eval.errors)
+    self.assertIn("cand_nan", pre_eval.errors)
+    # Broken and NaN candidates fail fast on random without incumbent evals.
+    self.assertNotIn(("cand_broken", "inc_0"), calls)
+    self.assertNotIn(("cand_nan", "inc_0"), calls)
+
+    # Full evaluate_agents reuses prev_gen AND precomputed pre-training scores.
+    calls.clear()
+    prev_gen = types.GenerationData(
+        generation=0,
+        fitness_grid=[[10.0]],
+        random_fitness=[0.5],
+        selected_agents=["inc_0"],
+        specialist_quality=1.0,
+        behavioral_diversity=0.0,
+        agents={"inc_0": inc_0},
+        generalization_scores={"inc_0": 1.0},
+    )
+    fitness_grid, random_fitness = pool.evaluate_agents(
+        agents={"inc_0": inc_0, "cand_ok": cand_ok},
+        prev_gen=prev_gen,
+        precomputed_grid=pre_eval.grid_scores,
+        precomputed_random=pre_eval.random_scores,
+    )
+
+    np.testing.assert_allclose(fitness_grid, [[10.0, 4.0], [9.0, 9.0]])
+    np.testing.assert_allclose(random_fitness, [0.5, 1.5])
+    # Only the new policy row (cand_ok on inc_0 and cand_ok on cand_ok) runs.
+    self.assertCountEqual(calls, [("inc_0", "cand_ok"), ("cand_ok", "cand_ok")])
 
 
 if __name__ == "__main__":
