@@ -126,6 +126,164 @@ class CallLoggingTest(absltest.TestCase):
     )
 
 
+class EmptyResponseRetryTest(parameterized.TestCase):
+
+  def setUp(self):
+    super().setUp()
+    self.sleep = self.enter_context(
+        mock.patch.object(llm_client.time, "sleep", autospec=True)
+    )
+    self.logger = mock.create_autospec(llm_client.CallLogger, instance=True)
+
+  def test_disabled_by_default_returns_empty_response_without_retrying(self):
+    backend = mock.Mock(return_value=llm_client.LLMOutput(text=""))
+    config = llm_client.LLMConfig(role="mutator", call_logger=self.logger)
+
+    output = _FakeLLM(config, backend).generate(_INPUT)
+
+    self.assertEqual(output.text, "")
+    backend.assert_called_once()
+    self.sleep.assert_not_called()
+    self.logger.log_call.assert_called_once()
+    self.assertIsNone(self.logger.log_call.call_args.kwargs["error_message"])
+
+  def test_retries_empty_and_whitespace_responses_and_logs_once(self):
+    backend = mock.Mock(
+        side_effect=[
+            llm_client.LLMOutput(text=""),
+            llm_client.LLMOutput(text="   \n\t "),
+            llm_client.LLMOutput(text="valid response"),
+        ]
+    )
+    config = llm_client.LLMConfig(
+        role="mutator",
+        call_logger=self.logger,
+        max_empty_retries=3,
+        empty_retry_delay_sec=2.0,
+    )
+
+    output = _FakeLLM(config, backend).generate(_INPUT)
+
+    self.assertEqual(output.text, "valid response")
+    self.assertEqual(backend.call_count, 3)
+    self.assertEqual([c.args[0] for c in self.sleep.call_args_list], [2.0, 4.0])
+    self.logger.log_call.assert_called_once()
+    self.assertEqual(
+        self.logger.log_call.call_args.args[1],
+        llm_client.LLMOutput(text="valid response"),
+    )
+    self.assertIsNone(self.logger.log_call.call_args.kwargs["error_message"])
+
+  def test_raises_llm_error_and_logs_failure_when_empty_retries_exhausted(self):
+    backend = mock.Mock(return_value=llm_client.LLMOutput(text="  "))
+    config = llm_client.LLMConfig(
+        role="mutator",
+        call_logger=self.logger,
+        max_empty_retries=2,
+        empty_retry_delay_sec=1.0,
+    )
+
+    with self.assertRaisesRegex(
+        errors.LLMError,
+        "_FakeLLM returned an empty response for gemini-2.5-flash after 3"
+        " attempt",
+    ):
+      _FakeLLM(config, backend).generate(_INPUT)
+
+    self.assertEqual(backend.call_count, 3)
+    self.assertEqual([c.args[0] for c in self.sleep.call_args_list], [1.0, 2.0])
+    self.logger.log_call.assert_called_once()
+    self.assertIsNone(self.logger.log_call.call_args.args[1])
+    self.assertIn(
+        "returned an empty response",
+        self.logger.log_call.call_args.kwargs["error_message"],
+    )
+
+  def test_zero_delay_skips_sleep(self):
+    backend = mock.Mock(
+        side_effect=[
+            llm_client.LLMOutput(text=""),
+            llm_client.LLMOutput(text="recovered"),
+        ]
+    )
+    config = llm_client.LLMConfig(
+        role="mutator",
+        max_empty_retries=1,
+        empty_retry_delay_sec=0.0,
+    )
+
+    output = _FakeLLM(config, backend).generate(_INPUT)
+
+    self.assertEqual(output.text, "recovered")
+    self.assertEqual(backend.call_count, 2)
+    self.sleep.assert_not_called()
+
+  def test_backoff_is_exponential_and_capped(self):
+    backend = mock.Mock(return_value=llm_client.LLMOutput(text=""))
+    config = llm_client.LLMConfig(
+        role="mutator",
+        max_empty_retries=4,
+        empty_retry_delay_sec=40.0,
+    )
+
+    with self.assertRaises(errors.LLMError):
+      _FakeLLM(config, backend).generate(_INPUT)
+
+    self.assertEqual(
+        [c.args[0] for c in self.sleep.call_args_list],
+        [40.0, 80.0, 120.0, 120.0],
+    )
+
+  def test_initial_delay_above_cap_is_capped(self):
+    backend = mock.Mock(return_value=llm_client.LLMOutput(text=""))
+    config = llm_client.LLMConfig(
+        role="mutator",
+        max_empty_retries=1,
+        empty_retry_delay_sec=200.0,
+    )
+
+    with self.assertRaises(errors.LLMError):
+      _FakeLLM(config, backend).generate(_INPUT)
+
+    self.assertEqual([c.args[0] for c in self.sleep.call_args_list], [120.0])
+
+  def test_with_sub_role_preserves_empty_retry_settings(self):
+    base = llm_client.LLMConfig(
+        role="evolution",
+        max_empty_retries=3,
+        empty_retry_delay_sec=0.5,
+    )
+    sub = base.with_sub_role("planner")
+
+    self.assertEqual(sub.role, "evolution:planner")
+    self.assertEqual(sub.max_empty_retries, 3)
+    self.assertEqual(sub.empty_retry_delay_sec, 0.5)
+
+  @parameterized.named_parameters(
+      ("negative_max_retries", {"max_empty_retries": -1}, "max_empty_retries"),
+      (
+          "negative_delay",
+          {"empty_retry_delay_sec": -0.5},
+          "empty_retry_delay_sec",
+      ),
+      (
+          "inf_delay",
+          {"empty_retry_delay_sec": float("inf")},
+          "empty_retry_delay_sec",
+      ),
+      (
+          "nan_delay",
+          {"empty_retry_delay_sec": float("nan")},
+          "empty_retry_delay_sec",
+      ),
+  )
+  def test_invalid_retry_config_raises_value_error(
+      self, overrides, error_regex
+  ):
+    with self.assertRaisesRegex(ValueError, error_regex):
+      llm_client.LLMConfig(role="mutator", **overrides)
+
+
 class GenAiLLMTest(parameterized.TestCase):
 
   def setUp(self):

@@ -29,6 +29,7 @@ import abc
 from collections.abc import Callable
 import dataclasses
 import functools
+import math
 import random
 import time
 from typing import Protocol
@@ -56,6 +57,9 @@ _HTTP_CLIENT_MODULE = "httpx"
 _GENAI_NUM_RETRIES = 10
 _GENAI_INITIAL_DELAY_SEC = 1.0
 _GENAI_MAX_DELAY_SEC = 120.0
+
+# Maximum backoff delay for empty-response retries across all LLM backends.
+_EMPTY_RETRY_MAX_DELAY_SEC = 120.0
 
 GENAI_BACKEND = "genai"
 
@@ -116,6 +120,29 @@ class LLMConfig:
   # Carried in the config so that it reaches every LLM created from it, e.g.
   # the per-role clients derived with `with_sub_role`.
   call_logger: CallLogger | None = None
+  # Number of additional attempts when a backend returns an empty or
+  # whitespace-only response. Defaults to 0 (disabled; empty responses are
+  # returned unchanged for backwards compatibility). When > 0 and all attempts
+  # return empty text, `LLM.generate()` raises `errors.LLMError`.
+  max_empty_retries: int = 0
+  # Base delay in seconds before retrying an empty response (0.0 disables
+  # sleeping). Subsequent retries use exponential backoff capped at
+  # `_EMPTY_RETRY_MAX_DELAY_SEC`.
+  empty_retry_delay_sec: float = 1.0
+
+  def __post_init__(self) -> None:
+    if self.max_empty_retries < 0:
+      raise ValueError(
+          f"max_empty_retries must be >= 0, got {self.max_empty_retries}."
+      )
+    if (
+        not math.isfinite(self.empty_retry_delay_sec)
+        or self.empty_retry_delay_sec < 0.0
+    ):
+      raise ValueError(
+          "empty_retry_delay_sec must be finite and >= 0, got"
+          f" {self.empty_retry_delay_sec}."
+      )
 
   def with_sub_role(self, sub_role: str) -> "LLMConfig":
     return dataclasses.replace(
@@ -161,6 +188,10 @@ class LLM(abc.ABC):
   def generate(self, llm_input: LLMInput) -> LLMOutput:
     """Generates content using the LLM and logs the call.
 
+    When `config.max_empty_retries > 0`, empty or whitespace-only backend
+    responses are retried with exponential backoff up to `max_empty_retries`
+    times, raising `errors.LLMError` if every attempt returns empty text.
+
     Args:
       llm_input: Model, prompt, and generation settings.
 
@@ -168,11 +199,12 @@ class LLM(abc.ABC):
       The backend response.
 
     Raises:
-      errors.LLMError: If the backend call fails, after the failure is logged.
+      errors.LLMError: If the backend call fails, or returns empty responses on
+        all attempts when `max_empty_retries > 0`, after the failure is logged.
     """
     start_time = time.monotonic()
     try:
-      llm_output = self._generate(llm_input)
+      llm_output = self._generate_with_empty_retries(llm_input)
     except errors.LLMError as err:
       # Record the backend's own exception when there is one.
       cause = err if err.__cause__ is None else err.__cause__
@@ -180,6 +212,37 @@ class LLM(abc.ABC):
       raise
     self._log_call(llm_input, llm_output, start_time)
     return llm_output
+
+  def _generate_with_empty_retries(self, llm_input: LLMInput) -> LLMOutput:
+    """Calls `_generate()`, optionally retrying empty/whitespace responses."""
+    max_retries = self._config.max_empty_retries
+    if max_retries == 0:
+      return self._generate(llm_input)
+
+    delay = min(self._config.empty_retry_delay_sec, _EMPTY_RETRY_MAX_DELAY_SEC)
+    for attempt in range(max_retries + 1):
+      llm_output = self._generate(llm_input)
+      if llm_output.text.strip():
+        return llm_output
+      if attempt == max_retries:
+        raise errors.LLMError(
+            f"{type(self).__name__} returned an empty response for"
+            f" {llm_input.model} after {attempt + 1} attempt(s)"
+        )
+      logging.warning(
+          "[%s] Empty LLM response for role %r (model=%s); retry %d/%d in"
+          " %.1fs",
+          type(self).__name__,
+          self._config.role,
+          llm_input.model,
+          attempt + 1,
+          max_retries,
+          delay,
+      )
+      if delay > 0.0:
+        time.sleep(delay)
+        delay = min(delay * 2.0, _EMPTY_RETRY_MAX_DELAY_SEC)
+    raise AssertionError("unreachable")  # pragma: no cover
 
   @abc.abstractmethod
   def _generate(self, llm_input: LLMInput) -> LLMOutput:
