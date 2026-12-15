@@ -59,6 +59,33 @@ class EvolutionAlgorithmConfig:
   # Gemini model used by the mutator and offspring planner.
   llm_model: str = "gemini-4-hydrogen"
 
+  # Flipped-order pre-training gate: evaluate candidate rewards against the
+  # random baseline and surviving incumbents before spending compute on training
+  # new policies. Successful pre-training evaluations are reused in the full
+  # generation cross-evaluation matrix so passing candidates incur zero extra
+  # evaluation cost. Disabled by default for backwards compatibility.
+  enable_pre_training_gate: bool = False
+  # When gating is enabled, reject candidates whose random-policy mean reward is
+  # >= this threshold (useful for bounded or known-scale reward domains).
+  pre_training_gate_max_random_score: float | None = None
+  # When gating is enabled, reject candidates on which any surviving incumbent
+  # already achieves mean reward >= this threshold.
+  pre_training_gate_max_incumbent_score: float | None = None
+  # When gating is enabled, reject candidates whose score profile across
+  # `[surviving incumbents..., random]` has Pearson correlation >= this
+  # threshold (in `(0, 1]`) with any surviving incumbent's reward column.
+  # Scale-invariant across arbitrary RL reward scales; requires at least 2
+  # surviving incumbents and non-constant score profiles.
+  pre_training_gate_max_profile_correlation: float | None = None
+
+  def __post_init__(self) -> None:
+    corr = self.pre_training_gate_max_profile_correlation
+    if corr is not None and not 0.0 < corr <= 1.0:
+      raise ValueError(
+          "pre_training_gate_max_profile_correlation must be in (0, 1], got"
+          f" {corr}."
+      )
+
   @classmethod
   def from_dict(cls, data: dict[str, Any]) -> "EvolutionAlgorithmConfig":
     """Creates an EvolutionAlgorithmConfig from a dictionary."""

@@ -75,6 +75,8 @@ class AgentData:
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
 class GenerationData:
+  """Summary and population artifacts for a single evolution generation."""
+
   generation: int
   fitness_grid: list[list[float]]
   random_fitness: list[float]
@@ -86,6 +88,10 @@ class GenerationData:
   # IDs of the agents whose training failed, mapped to the error. These agents
   # are left out of `agents`, of the fitness grid and of the selection.
   failed_agents: dict[str, str] = dataclasses.field(default_factory=dict)
+  # IDs of candidate agents rejected by the pre-training gate before training,
+  # mapped to the rejection reason. Left out of `agents`, the fitness grid, and
+  # selection.
+  gated_out_agents: dict[str, str] = dataclasses.field(default_factory=dict)
 
 
 def map_nested(
