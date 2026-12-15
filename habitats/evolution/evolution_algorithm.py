@@ -27,6 +27,7 @@ from absl import logging
 from clu import metric_writers
 from habitats.config import environment
 from habitats.evolution import evolution_algorithm_config
+from habitats.evolution import objective_critic as objective_critic_lib
 from habitats.evolution import offspring_generator as og
 from habitats.evolution import population_initializer
 from habitats.evolution import types
@@ -49,6 +50,7 @@ class EvolutionAlgorithm:
       api_key: str | None = None,
       training_pool: training_pool_lib.TrainingPool | None = None,
       llm_call_logger: llm_client.CallLogger | None = None,
+      objective_critic: objective_critic_lib.ObjectiveCritic | None = None,
   ):
     self.config = config
     self.run_id = run_id
@@ -86,6 +88,23 @@ class EvolutionAlgorithm:
         llm_backend=config.llm_backend,
         past_generations_to_look_at=config.past_generations_to_look_at,
     )
+
+    if objective_critic is not None:
+      self.objective_critic: objective_critic_lib.ObjectiveCritic | None = (
+          objective_critic
+      )
+    elif (
+        config.enable_pre_training_gate
+        and config.pre_training_gate_objective_rubric is not None
+    ):
+      self.objective_critic = objective_critic_lib.LLMObjectiveCritic(
+          rubric=config.pre_training_gate_objective_rubric,
+          model_name=config.llm_model,
+          llm_config=self.llm_config,
+          llm_backend=config.llm_backend,
+      )
+    else:
+      self.objective_critic = None
 
     # Initialize training pool: use provided pool or fallback to local
     # in-process worker
@@ -141,25 +160,46 @@ class EvolutionAlgorithm:
             "Agents: %s ", ", ".join(list(current_agents.keys())),
         )
 
+        prev_gen = self.generations_data[-1] if self.generations_data else None
+        incumbents = dict[str, types.AgentData]()
+        to_train = dict[str, types.AgentData]()
+        for agent_id, agent in current_agents.items():
+          is_survivor = prev_gen and agent_id in prev_gen.selected_agents
+          if is_survivor and agent.trained:
+            logging.info(
+                "Gen %d: Agent %s is a survivor and has already been trained.",
+                gen_idx,
+                agent_id,
+            )
+            incumbents[agent_id] = agent
+            continue
+          to_train[agent_id] = agent
+
+        # Pre-training gate ("flipped order"): evaluate candidate rewards
+        # against random + incumbents before training policies.
+        pre_training_gate_seconds = 0.0
+        gated_out_agents: dict[str, str] = {}
+        pre_eval: training_pool_lib.PreTrainingEvaluation | None = None
+        if self.config.enable_pre_training_gate and to_train:
+          gate_start = time.monotonic()
+          to_train, gated_out_agents, pre_eval = self._run_pre_training_gate(
+              gen_idx=gen_idx,
+              candidates=to_train,
+              incumbents=incumbents,
+              prev_gen=prev_gen,
+          )
+          for agent_id in gated_out_agents:
+            current_agents.pop(agent_id, None)
+          pre_training_gate_seconds = time.monotonic() - gate_start
+          if gated_out_agents and not current_agents:
+            raise errors.NoTrainedAgentsError(
+                f"Pre-training gate rejected all {len(gated_out_agents)}"
+                f" agents of generation {gen_idx}: {gated_out_agents}"
+            )
+
         # Train agents
         training_start = time.monotonic()
         with training_pool_lib.trace(f"gen {gen_idx}: Training"):
-          prev_gen = (
-              self.generations_data[-1] if self.generations_data else None
-          )
-          to_train = dict[str, types.AgentData]()
-          for agent_id, agent in current_agents.items():
-            is_survivor = prev_gen and agent_id in prev_gen.selected_agents
-            if is_survivor and agent.trained:
-              logging.info(
-                  "Gen %d: Agent %s is a survivor and has already been"
-                  " trained.",
-                  gen_idx,
-                  agent_id,
-              )
-              continue
-            to_train[agent_id] = agent
-
           if to_train:
             logging.info(
                 "Gen %d: Training %s agents",
@@ -182,9 +222,17 @@ class EvolutionAlgorithm:
 
         evaluation_start = time.monotonic()
         with training_pool_lib.trace(f"gen {gen_idx}: Evaluating"):
-          fitness_grid, random_fitness = self.training_pool.evaluate_agents(
-              agents=current_agents, prev_gen=prev_gen
-          )
+          if pre_eval is not None:
+            fitness_grid, random_fitness = self.training_pool.evaluate_agents(
+                agents=current_agents,
+                prev_gen=prev_gen,
+                precomputed_grid=pre_eval.grid_scores,
+                precomputed_random=pre_eval.random_scores,
+            )
+          else:
+            fitness_grid, random_fitness = self.training_pool.evaluate_agents(
+                agents=current_agents, prev_gen=prev_gen
+            )
         evaluation_seconds = time.monotonic() - evaluation_start
 
         self.save_state(f"Gen {gen_idx}: Selecting survivors...")
@@ -227,6 +275,7 @@ class EvolutionAlgorithm:
             specialist_quality=specialist_quality,
             behavioral_diversity=behavioral_diversity,
             failed_agents=failed_agents,
+            gated_out_agents=gated_out_agents,
         )
         self.generations_data.append(gen_data)
         self.save_state("Computing generation metrics...")
@@ -240,6 +289,7 @@ class EvolutionAlgorithm:
         scalars.update(
             total_agents_created=float(self._next_agent_id),
             population_seconds=population_seconds,
+            pre_training_gate_seconds=pre_training_gate_seconds,
             training_seconds=training_seconds,
             evaluation_seconds=evaluation_seconds,
             generation_seconds=time.monotonic() - generation_start,
@@ -275,6 +325,60 @@ class EvolutionAlgorithm:
       raise e
     finally:
       metrics_writer.close()
+
+  def _run_pre_training_gate(
+      self,
+      *,
+      gen_idx: int,
+      candidates: Mapping[str, types.AgentData],
+      incumbents: Mapping[str, types.AgentData],
+      prev_gen: types.GenerationData | None,
+  ) -> tuple[
+      dict[str, types.AgentData],
+      dict[str, str],
+      training_pool_lib.PreTrainingEvaluation,
+  ]:
+    """Evaluates and filters candidate rewards before policy training."""
+    self.save_state(
+        f"Gen {gen_idx}: Pre-training gate evaluating"
+        f" {len(candidates)} candidates..."
+    )
+    with training_pool_lib.trace(f"gen {gen_idx}: Pre-training gate"):
+      critic_gated_out: dict[str, str] = {}
+      remaining_candidates = dict(candidates)
+      if self.objective_critic is not None:
+        remaining_candidates, critic_gated_out = (
+            filter_candidates_by_objective_critic(
+                candidates=remaining_candidates,
+                critic=self.objective_critic,
+                generation=gen_idx,
+            )
+        )
+      if not remaining_candidates:
+        return {}, critic_gated_out, training_pool_lib.PreTrainingEvaluation()
+
+      pre_eval = self.training_pool.evaluate_candidates(
+          candidates=remaining_candidates,
+          incumbents=incumbents,
+      )
+      accepted, eval_gated_out = filter_candidates_by_pre_training_gate(
+          candidates=remaining_candidates,
+          pre_eval=pre_eval,
+          incumbent_ids=list(incumbents.keys()),
+          prev_gen=prev_gen,
+          config=self.config,
+          generation=gen_idx,
+      )
+    gated_out = {
+        cand_id: (
+            critic_gated_out[cand_id]
+            if cand_id in critic_gated_out
+            else eval_gated_out[cand_id]
+        )
+        for cand_id in candidates
+        if cand_id in critic_gated_out or cand_id in eval_gated_out
+    }
+    return accepted, gated_out, pre_eval
 
   def _train_agents(
       self,
@@ -425,6 +529,244 @@ def _get_prev_agent_to_idx(
   return {aid: idx for idx, aid in enumerate(prev_gen.agents.keys())}
 
 
+def _pearson_correlation(x: np.ndarray, y: np.ndarray) -> float | None:
+  """Returns Pearson correlation between `x` and `y`, or None if undefined."""
+  if len(x) < 2 or len(x) != len(y):
+    return None
+  x_centered = x - np.mean(x)
+  y_centered = y - np.mean(y)
+  denom = float(np.linalg.norm(x_centered) * np.linalg.norm(y_centered))
+  if denom <= 1e-12:
+    return None
+  return float(np.clip(np.dot(x_centered, y_centered) / denom, -1.0, 1.0))
+
+
+def _incumbent_column_profiles(
+    incumbent_ids: Sequence[str],
+    prev_gen: types.GenerationData | None,
+) -> dict[str, np.ndarray]:
+  """Builds each surviving incumbent's `[incumbents..., random]` score vector."""
+  if (
+      prev_gen is None
+      or len(incumbent_ids) < 2
+      or not prev_gen.fitness_grid
+      or not prev_gen.random_fitness
+  ):
+    return {}
+  prev_idx = _get_prev_agent_to_idx(prev_gen)
+  if any(aid not in prev_idx for aid in incumbent_ids):
+    return {}
+
+  profiles: dict[str, np.ndarray] = {}
+  for col_id in incumbent_ids:
+    col_j = prev_idx[col_id]
+    col_vals = [
+        float(prev_gen.fitness_grid[prev_idx[row_id]][col_j])
+        for row_id in incumbent_ids
+    ]
+    col_vals.append(float(prev_gen.random_fitness[col_j]))
+    profiles[col_id] = np.asarray(col_vals, dtype=float)
+  return profiles
+
+
+def _check_incumbent_mastery(
+    cand_id: str,
+    incumbent_ids: Sequence[str],
+    grid_scores: Mapping[tuple[str, str], float],
+    max_incumbent_score: float,
+) -> str | None:
+  """Returns a rejection reason if any incumbent scores >= threshold."""
+  scored = [
+      (inc_id, grid_scores[(inc_id, cand_id)])
+      for inc_id in incumbent_ids
+      if (inc_id, cand_id) in grid_scores
+  ]
+  if not scored:
+    return None
+  best_inc_id, best_score = max(scored, key=lambda item: item[1])
+  if best_score >= max_incumbent_score:
+    return (
+        f"PreTrainingGate(incumbent): {best_inc_id} scored"
+        f" {best_score:.4f} >= {max_incumbent_score:.4f}."
+    )
+  return None
+
+
+def _check_profile_correlation(
+    cand_id: str,
+    random_score: float,
+    incumbent_ids: Sequence[str],
+    grid_scores: Mapping[tuple[str, str], float],
+    incumbent_profiles: Mapping[str, np.ndarray],
+    max_correlation: float,
+) -> str | None:
+  """Returns a rejection reason if candidate profile correlates with an incumbent."""
+  if not incumbent_profiles:
+    return None
+  if any((inc_id, cand_id) not in grid_scores for inc_id in incumbent_ids):
+    return None
+  cand_profile = np.asarray(
+      [grid_scores[(inc_id, cand_id)] for inc_id in incumbent_ids]
+      + [random_score],
+      dtype=float,
+  )
+  for col_id, inc_profile in incumbent_profiles.items():
+    corr = _pearson_correlation(cand_profile, inc_profile)
+    if corr is not None and corr >= max_correlation:
+      return (
+          "PreTrainingGate(correlation): score profile correlation"
+          f" {corr:.4f} >= {max_correlation:.4f} with incumbent {col_id}."
+      )
+  return None
+
+
+def _evaluate_candidate_gate(
+    cand_id: str,
+    pre_eval: training_pool_lib.PreTrainingEvaluation,
+    incumbent_ids: Sequence[str],
+    incumbent_profiles: Mapping[str, np.ndarray],
+    config: evolution_algorithm_config.EvolutionAlgorithmConfig,
+) -> str | None:
+  """Returns the pre-training gate rejection reason for `cand_id`, or None."""
+  if cand_id in pre_eval.errors:
+    return pre_eval.errors[cand_id]
+  if cand_id not in pre_eval.random_scores:
+    return (
+        f"PreTrainingGate(missing): no random evaluation score for {cand_id}."
+    )
+  random_score = pre_eval.random_scores[cand_id]
+  if not np.isfinite(random_score):
+    return (
+        f"PreTrainingGate(non_finite): random score {random_score} is not"
+        " finite."
+    )
+  if (
+      config.pre_training_gate_max_random_score is not None
+      and random_score >= config.pre_training_gate_max_random_score
+  ):
+    return (
+        f"PreTrainingGate(random): random score {random_score:.4f} >="
+        f" {config.pre_training_gate_max_random_score:.4f}."
+    )
+  if config.pre_training_gate_max_incumbent_score is not None:
+    reason = _check_incumbent_mastery(
+        cand_id=cand_id,
+        incumbent_ids=incumbent_ids,
+        grid_scores=pre_eval.grid_scores,
+        max_incumbent_score=config.pre_training_gate_max_incumbent_score,
+    )
+    if reason is not None:
+      return reason
+  if config.pre_training_gate_max_profile_correlation is not None:
+    return _check_profile_correlation(
+        cand_id=cand_id,
+        random_score=random_score,
+        incumbent_ids=incumbent_ids,
+        grid_scores=pre_eval.grid_scores,
+        incumbent_profiles=incumbent_profiles,
+        max_correlation=config.pre_training_gate_max_profile_correlation,
+    )
+  return None
+
+
+def filter_candidates_by_objective_critic(
+    candidates: Mapping[str, types.AgentData],
+    critic: objective_critic_lib.ObjectiveCritic,
+    generation: int,
+) -> tuple[dict[str, types.AgentData], dict[str, str]]:
+  """Filters candidate rewards via a Stage 0 `ObjectiveCritic`.
+
+  Args:
+    candidates: Untrained candidate agents keyed by ID.
+    critic: Objective critic reviewing each candidate's reward code and
+      reasoning.
+    generation: Generation index, for logging.
+
+  Returns:
+    A tuple `(approved_candidates, gated_out_agents)` preserving candidate
+    order, where `gated_out_agents` maps each rejected ID to a
+    `"PreTrainingGate(critic): ..."` reason.
+  """
+  approved: dict[str, types.AgentData] = {}
+  gated_out: dict[str, str] = {}
+  for cand_id, agent in candidates.items():
+    verdict = critic.review(
+        reward_code=agent.reward_code,
+        reasoning=agent.reasoning,
+    )
+    if verdict.approved:
+      approved[cand_id] = agent
+    else:
+      reason = f"PreTrainingGate(critic): {verdict.reason}"
+      logging.info(
+          "Gen %d: objective critic rejected candidate %s: %s",
+          generation,
+          cand_id,
+          verdict.reason,
+      )
+      gated_out[cand_id] = reason
+  return approved, gated_out
+
+
+def filter_candidates_by_pre_training_gate(
+    candidates: Mapping[str, types.AgentData],
+    pre_eval: training_pool_lib.PreTrainingEvaluation,
+    incumbent_ids: Sequence[str],
+    prev_gen: types.GenerationData | None,
+    config: evolution_algorithm_config.EvolutionAlgorithmConfig,
+    generation: int,
+) -> tuple[dict[str, types.AgentData], dict[str, str]]:
+  """Filters candidate rewards using pre-training evaluation results.
+
+  Checks each candidate in order for:
+    1. Evaluation errors or non-finite scores.
+    2. Triviality under the random baseline
+       (`pre_training_gate_max_random_score`).
+    3. Mastery by an existing incumbent
+       (`pre_training_gate_max_incumbent_score`).
+    4. Scale-invariant behavioral redundancy via Pearson correlation of score
+       profiles (`pre_training_gate_max_profile_correlation`).
+
+  Args:
+    candidates: Untrained candidate agents keyed by ID.
+    pre_eval: Pre-training evaluations from `TrainingPool.evaluate_candidates`.
+    incumbent_ids: Surviving incumbent policy IDs evaluated in `pre_eval`.
+    prev_gen: Previous generation data (used for incumbent profile columns).
+    config: Evolution algorithm configuration holding gate thresholds.
+    generation: Generation index, for logging.
+
+  Returns:
+    A tuple `(accepted_candidates, gated_out_agents)` preserving candidate
+    order, where `gated_out_agents` maps each rejected ID to its reason.
+  """
+  incumbent_profiles = (
+      _incumbent_column_profiles(incumbent_ids, prev_gen)
+      if config.pre_training_gate_max_profile_correlation is not None
+      else {}
+  )
+  accepted: dict[str, types.AgentData] = {}
+  gated_out: dict[str, str] = {}
+  for cand_id, agent in candidates.items():
+    reason = _evaluate_candidate_gate(
+        cand_id=cand_id,
+        pre_eval=pre_eval,
+        incumbent_ids=incumbent_ids,
+        incumbent_profiles=incumbent_profiles,
+        config=config,
+    )
+    if reason is None:
+      accepted[cand_id] = agent
+    else:
+      logging.info(
+          "Gen %d: pre-training gate rejected candidate %s: %s",
+          generation,
+          cand_id,
+          reason,
+      )
+      gated_out[cand_id] = reason
+  return accepted, gated_out
+
+
 def drop_failed_agents(
     agents: Mapping[str, types.AgentData], generation: int
 ) -> tuple[dict[str, types.AgentData], dict[str, str]]:
@@ -525,8 +867,8 @@ def select_survivors(
 def next_agent_index(generations: Sequence[types.GenerationData]) -> int:
   """Returns the index following those of all the agents of `generations`.
 
-  Failed agents count too, so that their IDs, which also name their checkpoint
-  directories, are never reused.
+  Failed and gated-out agents count too, so that their IDs, which also name
+  their checkpoint directories, are never reused.
 
   Args:
     generations: The generations of a run.
@@ -534,7 +876,11 @@ def next_agent_index(generations: Sequence[types.GenerationData]) -> int:
   indices = [
       int(agent_id.split("_")[-1])
       for generation in generations
-      for agent_id in (*generation.agents, *generation.failed_agents)
+      for agent_id in (
+          *generation.agents,
+          *generation.failed_agents,
+          *generation.gated_out_agents,
+      )
   ]
   return max(indices, default=-1) + 1
 
@@ -561,11 +907,13 @@ def compute_generation_metrics(
   """
   num_agents = len(gen_data.agents)
   num_failed = float(len(gen_data.failed_agents))
+  num_gated_out = float(len(gen_data.gated_out_agents))
   if num_agents == 0:
     return {
         "num_agents": 0.0,
         "num_trained": float(num_trained),
         "num_failed": num_failed,
+        "num_gated_out": num_gated_out,
     }
 
   num_survivors = len(gen_data.selected_agents)
@@ -583,6 +931,7 @@ def compute_generation_metrics(
       "num_survivors": float(num_survivors),
       "num_trained": float(num_trained),
       "num_failed": num_failed,
+      "num_gated_out": num_gated_out,
       "survival_rate": num_survivors / num_agents,
       "generalization_mean": float(np.mean(generalization)),
       "generalization_max": float(np.max(generalization)),
