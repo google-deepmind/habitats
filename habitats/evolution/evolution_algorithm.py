@@ -18,6 +18,7 @@
 
 from collections.abc import Mapping, Sequence
 import dataclasses
+import math
 import os
 import random
 import time
@@ -210,6 +211,12 @@ class EvolutionAlgorithm:
             agent_ids=agent_ids,
             norm_fitness_grid=norm_fitness_grid,
             norm_random_fitness=norm_random_fitness,
+            win_margin=self.config.selection_win_margin,
+            agent_costs=[
+                current_agents[aid].complexity_cost for aid in agent_ids
+            ],
+            enable_cost_subsumption=self.config.enable_cost_subsumption,
+            cost_margin=self.config.subsumption_cost_margin,
         )
 
         generalization_scores = {
@@ -467,50 +474,161 @@ def drop_failed_agents(
   return trained_agents, failed_agents
 
 
+def _has_strictly_lower_cost(
+    candidate_cost: float | None,
+    survivor_cost: float | None,
+    cost_margin: float,
+) -> bool:
+  """Returns True if `candidate_cost` improves over `survivor_cost`."""
+  if (
+      candidate_cost is None
+      or survivor_cost is None
+      or not math.isfinite(candidate_cost)
+      or not math.isfinite(survivor_cost)
+  ):
+    return False
+  if cost_margin == 0.0:
+    return candidate_cost < survivor_cost
+  return candidate_cost <= survivor_cost - cost_margin
+
+
+def _find_cost_subsumer(
+    survivor_idx: int,
+    norm_fitness_grid: np.ndarray,
+    norm_random_fitness: np.ndarray,
+    agent_costs: Sequence[float | None],
+    win_margin: float,
+    cost_margin: float,
+) -> int | None:
+  """Returns the cheapest agent index that directly subsumes `survivor_idx`.
+
+  An agent `c` directly subsumes survivor `s` when:
+    1. `c` has lower finite complexity cost than `s` (by at least `cost_margin`,
+       or strictly lower when `cost_margin == 0.0`).
+    2. For every column `j` where `s` beats the random baseline by more than
+       `win_margin` (always including `s`'s own column), `c` scores at least
+       `norm_fitness_grid[s][j] - win_margin`.
+
+  Ties among valid subsumers break by lowest cost, then highest score on column
+  `survivor_idx`, then earliest index.
+  """
+  num_agents = len(agent_costs)
+  held_columns = [
+      j
+      for j in range(num_agents)
+      if j == survivor_idx
+      or norm_fitness_grid[survivor_idx][j]
+      > norm_random_fitness[j] + win_margin
+  ]
+  survivor_cost = agent_costs[survivor_idx]
+
+  best_idx: int | None = None
+  best_key: tuple[float, float, int] | None = None
+  for cand_idx in range(num_agents):
+    if cand_idx == survivor_idx:
+      continue
+    cand_cost = agent_costs[cand_idx]
+    if not _has_strictly_lower_cost(cand_cost, survivor_cost, cost_margin):
+      continue
+    if all(
+        norm_fitness_grid[cand_idx][j]
+        >= norm_fitness_grid[survivor_idx][j] - win_margin
+        for j in held_columns
+    ):
+      assert cand_cost is not None
+      key = (
+          cand_cost,
+          -float(norm_fitness_grid[cand_idx][survivor_idx]),
+          cand_idx,
+      )
+      if best_key is None or key < best_key:
+        best_key = key
+        best_idx = cand_idx
+  return best_idx
+
+
 def select_survivors(
     agent_ids: Sequence[str],
     norm_fitness_grid: np.ndarray,
     norm_random_fitness: np.ndarray,
+    *,
+    win_margin: float = 0.0,
+    agent_costs: Sequence[float | None] | None = None,
+    enable_cost_subsumption: bool = False,
+    cost_margin: float = 0.0,
 ) -> list[str]:
   """Selects surviving specialist agents from the column-normalized fitness grid.
 
   An agent `i` survives if its policy is the top performer on its own reward
-  column `i` and strictly outperforms the random baseline on reward `i`. Ties
-  on column `i` are broken in favor of earlier (incumbent) agents (`k < i`) so
-  that a redundant clone offspring cannot mutually annihilate its parent, while
-  still rejecting duplicate later agents. If no agent qualifies, falls back to
-  the single agent with the highest margin over random.
+  column `i` and outperforms the random baseline on reward `i` by strictly more
+  than `win_margin`. Ties (or differences within `win_margin`) on column `i`
+  are broken in favor of earlier (incumbent) agents (`k < i`) so that a
+  redundant clone or noisy variant cannot mutually annihilate or knock out its
+  parent, while still rejecting duplicate later agents.
+
+  When `enable_cost_subsumption` is True and `agent_costs` are provided, each
+  selected survivor `s` is checked against all lower-cost agents: if a strictly
+  cheaper agent `c` matches `s` within `win_margin` on every column where `s`
+  beats random (including column `s` itself), `c` replaces `s` in the survivor
+  set (allowing a simpler unified policy to subsume one or more complex
+  specialists). Direct single-pass subsumption prevents margin-drift chains and
+  strict cost ordering prevents cycles.
+
+  If no agent qualifies in the specialist pass, falls back to the single agent
+  with the highest margin over random.
 
   Args:
     agent_ids: Ordered sequence of agent IDs corresponding to grid rows/columns.
     norm_fitness_grid: Column-normalized fitness matrix of shape (N, N).
     norm_random_fitness: Column-normalized random policy fitness of shape (N,).
+    win_margin: Non-negative finite margin required to beat an earlier incumbent
+      or the random baseline. Defaults to 0.0 (exact comparison).
+    agent_costs: Optional per-agent scalar complexity costs aligned with
+      `agent_ids` (lower is better; `None` entries are excluded from
+      subsumption).
+    enable_cost_subsumption: Whether to apply cost-aware subsumption after the
+      specialist selection pass.
+    cost_margin: Non-negative finite minimum cost reduction required for
+      subsumption (when 0.0, any strictly lower cost qualifies).
 
   Returns:
-    List of surviving agent IDs.
+    List of surviving agent IDs in `agent_ids` order.
+
+  Raises:
+    ValueError: If `win_margin` or `cost_margin` is negative or non-finite, or
+      if `agent_costs` length does not match `agent_ids`.
   """
+  if not math.isfinite(win_margin) or win_margin < 0.0:
+    raise ValueError(f"win_margin must be finite and >= 0, got {win_margin}.")
+  if not math.isfinite(cost_margin) or cost_margin < 0.0:
+    raise ValueError(f"cost_margin must be finite and >= 0, got {cost_margin}.")
+  if agent_costs is not None and len(agent_costs) != len(agent_ids):
+    raise ValueError(
+        f"agent_costs length ({len(agent_costs)}) must match agent_ids length"
+        f" ({len(agent_ids)})."
+    )
   if not agent_ids:
     return []
 
-  selected_ids: list[str] = []
-  for i, agent_id in enumerate(agent_ids):
+  selected_indices: list[int] = []
+  for i in range(len(agent_ids)):
     self_fitness = norm_fitness_grid[i][i]
 
     is_best = True
     for k in range(len(agent_ids)):
-      if k < i and norm_fitness_grid[k][i] >= self_fitness:
+      if k < i and norm_fitness_grid[k][i] >= self_fitness - win_margin:
         is_best = False
         break
-      if k > i and norm_fitness_grid[k][i] > self_fitness:
+      if k > i and norm_fitness_grid[k][i] > self_fitness + win_margin:
         is_best = False
         break
 
-    beats_random = self_fitness > norm_random_fitness[i]
+    beats_random = self_fitness > norm_random_fitness[i] + win_margin
 
     if is_best and beats_random:
-      selected_ids.append(agent_id)
+      selected_indices.append(i)
 
-  if not selected_ids:
+  if not selected_indices:
     margins = [
         norm_fitness_grid[i][i] - norm_random_fitness[i]
         for i in range(len(agent_ids))
@@ -518,8 +636,33 @@ def select_survivors(
     best_idx = int(np.argmax(margins))
     selected_ids = [agent_ids[best_idx]]
     logging.info("Extinction fallback: selected %s", selected_ids[0])
+    return selected_ids
 
-  return selected_ids
+  if enable_cost_subsumption and agent_costs is not None:
+    final_indices: set[int] = set()
+    for surv_idx in selected_indices:
+      subsumer = _find_cost_subsumer(
+          survivor_idx=surv_idx,
+          norm_fitness_grid=norm_fitness_grid,
+          norm_random_fitness=norm_random_fitness,
+          agent_costs=agent_costs,
+          win_margin=win_margin,
+          cost_margin=cost_margin,
+      )
+      if subsumer is not None:
+        logging.info(
+            "Cost subsumption: %s (cost=%s) subsumes %s (cost=%s)",
+            agent_ids[subsumer],
+            agent_costs[subsumer],
+            agent_ids[surv_idx],
+            agent_costs[surv_idx],
+        )
+        final_indices.add(subsumer)
+      else:
+        final_indices.add(surv_idx)
+    selected_indices = sorted(final_indices)
+
+  return [agent_ids[i] for i in selected_indices]
 
 
 def next_agent_index(generations: Sequence[types.GenerationData]) -> int:
