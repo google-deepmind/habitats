@@ -82,6 +82,17 @@ class TrainingWorkerInterface(Protocol):
 LocalTrainingWorkerInterface = TrainingWorkerInterface
 
 
+def agent_training_seed(base_seed: int, agent_id: str) -> int:
+  """Mixes the base seed with the agent ID to produce a unique seed per agent."""
+  try:
+    agent_index = int(agent_id.rsplit("_", 1)[-1])
+  except ValueError:
+    agent_index = 0
+  seed_sequence = np.random.SeedSequence([base_seed, agent_index])
+  # Below 2**31 so that the seed fits every consumer, e.g. int32 seeds.
+  return int(seed_sequence.generate_state(1)[0] >> 1)
+
+
 @dataclasses.dataclass(frozen=True)
 class GridEvaluationTask:
   """Task to evaluate a specific policy against a specific reward function."""
@@ -142,7 +153,7 @@ class TrainingWorker:
       checkpoint_path: str,
   ) -> training_interface.TrainingStatistics:
     """See `TrainingWorkerInterface.train`."""
-    seed = self._base_interface_config.seed
+    seed = agent_training_seed(self._base_interface_config.seed, agent.id)
     random.seed(seed)
     np.random.seed(seed)
 
@@ -154,6 +165,7 @@ class TrainingWorker:
         self._base_interface_config,
         checkpoint_path=checkpoint_path,
         tag=agent.id,
+        seed=seed,
     )
     interface = training_interface_registry.get(
         self._training_config.training_interface
@@ -177,7 +189,8 @@ class TrainingWorker:
       policy_agent: types.AgentData | None = None,
   ) -> training_interface.EvaluationOutput:
     """Evaluates a policy on an environment wrapped with reward_agent's reward."""
-    seed = self._base_interface_config.seed
+    # The random baseline samples from the global RNG.
+    seed = self._base_interface_config.eval_seed
     random.seed(seed)
     np.random.seed(seed)
 
