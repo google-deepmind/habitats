@@ -217,6 +217,11 @@ class TrainingInterfaceConfig:
   num_episodes: int = 10000
   seed: int = 42
 
+  # Seed of the evaluation environments and of the random baseline policy. It
+  # is independent of `seed` so that runs of a seed sweep evaluate every policy
+  # on the same episodes, rather than adding evaluation noise to the sweep.
+  eval_seed: int = 42
+
   # Number of episodes when evaluating
   num_eval_episodes: int = 10
 
