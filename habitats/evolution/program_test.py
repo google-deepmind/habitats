@@ -37,7 +37,6 @@ class ProgramTest(absltest.TestCase):
             training_config=training.get_config("ppo_cartpole"),
             num_generations=2,
             initial_population_size=2,
-            num_eval_episodes=2,
         ),
         run_id="run",
     )

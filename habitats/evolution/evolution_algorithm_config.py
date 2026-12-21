@@ -34,7 +34,6 @@ class EvolutionAlgorithmConfig:
   initial_population_size: int = 4
   # Maximum number of new offspring per generation. If None, it is not limited.
   max_new_offspring_per_generation: int | None = 5
-  num_eval_episodes: int = 10
   max_workers: int = 10
   max_population_size: int | None = None
 
@@ -49,6 +48,19 @@ class EvolutionAlgorithmConfig:
 
   # Number of past generations to consider when generating new offspring.
   past_generations_to_look_at: int = 4
+
+  # Whether the offspring generator may end the run before `num_generations`,
+  # e.g. when the planner returns no offspring. Disabling it makes runs of a
+  # seed sweep comparable, since they all report the same generations: a stop
+  # request then only skips adding offspring to that generation.
+  allow_early_stop: bool = True
+
+  # Normalized fitness margin within which survival decisions are ties. A
+  # policy must beat an older policy on its own reward, and the random policy,
+  # by more than this margin to survive; ties go to the older policy. A small
+  # margin keeps training noise from flipping which near-identical agents
+  # survive, which would change the planner's input and hence the whole run.
+  survivor_tolerance: float = 0.0
 
   # Name of the LLM backend used for every LLM call (see
   # `habitats.lib.llm_client.get_backend`). The built-in `"genai"` backend
