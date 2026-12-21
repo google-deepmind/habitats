@@ -69,7 +69,6 @@ def habitats() -> EvolutionConfig:
           training_config=training.get_config('test'),
           num_generations=10,
           initial_population_size=1,
-          num_eval_episodes=10,
           offspring_generator=og.OffspringGeneratorName.PLANNED_MUTATION,
       ),
   )
@@ -90,8 +89,11 @@ def habitats_mini_card_deck() -> EvolutionConfig:
           preset.evolution_algorithm_config,
           training_config=training.get_config('q_learning_mini_card_deck'),
           num_generations=30,
-          initial_population_size=3,
-          max_new_offspring_per_generation=10,
+          initial_population_size=1,
+          max_new_offspring_per_generation=5,
+          # Make runs of a seed sweep comparable and less sensitive to noise.
+          allow_early_stop=False,
+          survivor_tolerance=0.05,
           population_initializer=(
               population_initializer.PopulationInitializerName.SAME_REWARD
           ),
@@ -233,6 +235,5 @@ def habitats_test() -> EvolutionConfig:
           training_config=training.get_config('test'),
           num_generations=3,
           initial_population_size=2,
-          num_eval_episodes=2,
       ),
   )

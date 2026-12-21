@@ -164,6 +164,66 @@ class TrainingPoolTest(absltest.TestCase):
           checkpoint_path=os.path.join(self.temp_dir, "agent_0"),
       )
 
+  def test_agent_training_seed_differs_per_agent_and_base_seed(self):
+    seeds = {
+        training_pool.agent_training_seed(base_seed, f"agent_{index}")
+        for base_seed in range(3)
+        for index in range(3)
+    }
+    # Unlike `base_seed + index`, runs of a seed sweep never share seeds.
+    self.assertLen(seeds, 9)
+    self.assertEqual(
+        training_pool.agent_training_seed(0, "agent_1"),
+        training_pool.agent_training_seed(0, "agent_1"),
+    )
+    for seed in seeds:
+      self.assertBetween(seed, 0, 2**31 - 1)
+
+  def test_worker_trains_each_agent_with_its_own_seed(self):
+    interface = mock.create_autospec(
+        training_interface.TrainingInterface, instance=True
+    )
+    interface.train.return_value = training_interface.TrainingOutput.empty()
+    interface_cls = mock.Mock(return_value=interface)
+    worker = training_pool.TrainingWorker(self.training_config)
+
+    with mock.patch.object(
+        training_interface_registry, "get", return_value=interface_cls
+    ):
+      for agent_id in ("agent_0", "agent_1"):
+        worker.train(
+            agent=_make_dummy_agent(agent_id),
+            checkpoint_path=os.path.join(self.temp_dir, agent_id),
+        )
+
+    base_seed = self.training_config.training_interface_config.seed
+    self.assertEqual(
+        [call.args[0].seed for call in interface_cls.call_args_list],
+        [
+            training_pool.agent_training_seed(base_seed, "agent_0"),
+            training_pool.agent_training_seed(base_seed, "agent_1"),
+        ],
+    )
+
+  def test_random_baseline_evaluation_does_not_depend_on_training_seed(self):
+    def random_baseline_rewards(seed: int) -> np.ndarray:
+      config = dataclasses.replace(
+          self.training_config,
+          training_interface_config=dataclasses.replace(
+              self.training_config.training_interface_config,
+              seed=seed,
+              num_eval_episodes=5,
+          ),
+      )
+      worker = training_pool.TrainingWorker(config)
+      return worker.evaluate(
+          reward_agent=_make_dummy_agent("agent_0"), policy_agent=None
+      ).episode_rewards
+
+    np.testing.assert_array_equal(
+        random_baseline_rewards(0), random_baseline_rewards(1)
+    )
+
   def test_pool_train_agents_parallel(self):
     worker1 = training_pool.TrainingWorker(self.training_config)
     worker2 = training_pool.TrainingWorker(self.training_config)

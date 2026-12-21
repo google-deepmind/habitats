@@ -296,7 +296,7 @@ class QLearningInterface(
       is_random_policy: bool = False,
   ) -> training_interface.EvaluationOutput:
     """Evaluates the agent."""
-    env = env_factory(self.config.seed, self.config.playground)
+    env = env_factory(self.config.eval_seed, self.config.playground)
     self.verify_env(env)
     action_spec = env.action_spec()
     assert isinstance(action_spec, specs.DiscreteArray)
