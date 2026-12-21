@@ -205,6 +205,48 @@ class SelectSurvivorsTest(absltest.TestCase):
     )
     self.assertEqual(selected, ["agent_0"])
 
+  def test_tolerance_keeps_only_the_incumbent_of_near_clones(self):
+    # Three policies trained on the same reward differ only by training noise.
+    near_clones = np.array([
+        [1.0, 0.98, 1.0],
+        [0.99, 1.0, 0.97],
+        [1.0, 0.99, 0.98],
+    ])
+    random_fitness = np.zeros(3)
+    agent_ids = ["agent_0", "agent_1", "agent_2"]
+
+    # Without tolerance, the noise decides which clones survive.
+    self.assertEqual(
+        evolution_algorithm.select_survivors(
+            agent_ids, near_clones, random_fitness
+        ),
+        ["agent_0", "agent_1"],
+    )
+    self.assertEqual(
+        evolution_algorithm.select_survivors(
+            agent_ids, near_clones, random_fitness, tolerance=0.05
+        ),
+        ["agent_0"],
+    )
+
+  def test_tolerance_keeps_clear_specialists(self):
+    selected = evolution_algorithm.select_survivors(
+        agent_ids=["agent_0", "agent_1"],
+        norm_fitness_grid=np.array([[1.0, 0.2], [0.3, 1.0]]),
+        norm_random_fitness=np.array([0.0, 0.0]),
+        tolerance=0.05,
+    )
+    self.assertEqual(selected, ["agent_0", "agent_1"])
+
+  def test_tolerance_requires_beating_random_by_margin(self):
+    selected = evolution_algorithm.select_survivors(
+        agent_ids=["agent_0", "agent_1"],
+        norm_fitness_grid=np.array([[1.0, 0.0], [0.0, 0.03]]),
+        norm_random_fitness=np.array([0.0, 0.0]),
+        tolerance=0.05,
+    )
+    self.assertEqual(selected, ["agent_0"])
+
 
 class NextAgentIndexTest(absltest.TestCase):
 
@@ -385,6 +427,49 @@ class EvolvePopulationTest(absltest.TestCase):
       algo.evolve_population()
 
     self.assertTrue(algo.check_equilibrium())
+
+  def test_stop_request_is_ignored_when_early_stop_is_disabled(self):
+    config = evolution_algorithm_config.EvolutionAlgorithmConfig(
+        training_config=training.get_config("test"),
+        max_new_offspring_per_generation=2,
+        allow_early_stop=False,
+    )
+    mock_worker = mock.create_autospec(
+        training_pool_lib.TrainingWorkerInterface, instance=True
+    )
+    pool = training_pool_lib.TrainingPool([mock_worker])
+
+    with mock.patch.object(llm_client, "get_backend", autospec=True):
+      algo = evolution_algorithm.EvolutionAlgorithm(
+          config=config,
+          run_id="test_run",
+          training_pool=pool,
+      )
+
+    survivor = dataclasses.replace(_agent("agent_0"), reward_code="return 1.0")
+    gen0 = types.GenerationData(
+        generation=0,
+        fitness_grid=[[1.0]],
+        random_fitness=[0.0],
+        selected_agents=["agent_0"],
+        specialist_quality=1.0,
+        behavioral_diversity=0.0,
+        agents={"agent_0": survivor},
+        generalization_scores={"agent_0": 1.0},
+    )
+    algo.generations_data = [gen0]
+    algo._next_agent_id = 1
+    algo.offspring_generator.stop_requested = True
+
+    with mock.patch.object(
+        algo.offspring_generator,
+        "generate_offspring",
+        return_value=[],
+    ):
+      next_agents = algo.evolve_population()
+
+    self.assertFalse(algo.check_equilibrium())
+    self.assertEqual(list(next_agents), ["agent_0"])
 
 
 class RunTest(absltest.TestCase):

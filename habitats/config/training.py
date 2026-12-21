@@ -286,13 +286,14 @@ def get_qlearning_card_deck_interface_config() -> (
 ):
   """Returns the Q-learning interface config for card deck games."""
   return training_interface.TrainingInterfaceConfig(
-      num_episodes=5000,
-      log_every=10,
+      num_episodes=20_000,
       learning_rate=0.05,
       discount_factor=0.95,
+      epsilon_decay=0.9995,
+      max_eval_steps=100,
+      log_every=10,
       exploration_fraction=0.8,
       num_eval_episodes=50,
-      max_eval_steps=100,
   )
 
 
