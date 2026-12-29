@@ -45,7 +45,7 @@ def _make_dummy_agent(
 ) -> types.AgentData:
   return types.AgentData(
       id=agent_id,
-      reward_code=reward_code,
+      objective=types.RewardCodeObjective(code=reward_code),
       generation=0,
       generalization_score=0.0,
       training_statistics=training_interface.TrainingStatistics.empty(),

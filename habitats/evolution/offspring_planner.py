@@ -15,8 +15,10 @@
 
 """LLM-based offspring planner for evolutionary reward search."""
 
+import abc
 from collections.abc import Sequence
 import dataclasses
+from typing import override
 
 from absl import logging
 from habitats.evolution import types
@@ -24,6 +26,7 @@ from habitats.lib import llm_client
 from habitats.lib import llm_parser
 from habitats.lib import metrics
 from habitats.lib import prompt_loader
+
 
 @dataclasses.dataclass
 class OffspringPlan:
@@ -36,27 +39,58 @@ class OffspringPlanningError(Exception):
   """Raised when offspring planning fails due to API or parsing errors."""
 
 
-class OffspringPlanner:
-  """Uses Gemini to plan the next generation of offspring."""
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class PlannerConfig:
+  """Base configuration shared by offspring planners."""
 
-  def __init__(
+  model_name: str
+  llm_config: llm_client.LLMConfig
+  llm_backend: str = llm_client.GENAI_BACKEND
+  past_generations_to_look_at: int = 2
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class OffspringRewardCodePlannerConfig(PlannerConfig):
+  """Configuration for `OffspringRewardCodePlanner`."""
+
+  environment: str
+
+
+class Planner(abc.ABC):
+  """Objective-agnostic interface mapping generation history to offspring plans."""
+
+  @abc.abstractmethod
+  def plan_generation(
       self,
-      environment: str,
-      model_name: str,
-      llm_config: llm_client.LLMConfig,
-      llm_backend: str = llm_client.GENAI_BACKEND,
-      past_generations_to_look_at: int = 2,
-  ):
-    """Initializes the OffspringPlanner."""
-    self.llm_config = llm_config
-    self.model_name = model_name
+      prev_gens: Sequence[types.GenerationData],
+      max_new_offspring_count: int | None,
+  ) -> list[OffspringPlan]:
+    """Plans the next generation of offspring (empty list requests stop)."""
+
+
+class NeedsPlanner(abc.ABC):
+  """Interface for components that construct and own an offspring `Planner`."""
+
+  @abc.abstractmethod
+  def create_planner(self) -> Planner:
+    """Creates the `Planner` used to plan the next generation."""
+
+
+class OffspringRewardCodePlanner(Planner):
+  """Uses Gemini to plan the next generation of RL reward-code offspring."""
+
+  def __init__(self, config: OffspringRewardCodePlannerConfig):
+    """Initializes the OffspringRewardCodePlanner."""
+    self.config = config
+    self.llm_config = config.llm_config
+    self.model_name = config.model_name
     self._llm = llm_client.get_backend(
-        llm_backend,
-        config=llm_config.with_sub_role("planner"),
+        config.llm_backend,
+        config=config.llm_config.with_sub_role("planner"),
     )
-    self.environment = environment
+    self.environment = config.environment
     self.env_desc = prompt_loader.load_env_description(self.environment)
-    self.past_generations_to_look_at = past_generations_to_look_at
+    self.past_generations_to_look_at = config.past_generations_to_look_at
 
     self.planner_si = prompt_loader.load_offspring_generator_prompt(
         "planner/system_instruction"
@@ -65,6 +99,7 @@ class OffspringPlanner:
         "planner/user_prompt"
     )
 
+  @override
   def plan_generation(
       self,
       prev_gens: Sequence[types.GenerationData],
@@ -133,7 +168,8 @@ class OffspringPlanner:
         generalization = f"Generalization Score: {score:.4f}"
         if aid not in seen_agents:
           generation_report += (
-              f"{aid} ({selected}, {generalization}): {agent.reward_code}\n"
+              f"{aid} ({selected}, {generalization}):"
+              f" {agent.objective.render_for_prompt()}\n"
           )
           seen_agents.add(aid)
         else:

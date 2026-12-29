@@ -19,7 +19,10 @@ import json
 from unittest import mock
 
 from absl.testing import absltest
+from habitats.evolution import mutator
 from habitats.evolution import offspring_generator
+from habitats.evolution import offspring_planner
+from habitats.evolution import population_initializer
 from habitats.evolution import types
 from habitats.lib import llm_client
 from habitats.training import training_interface
@@ -33,7 +36,7 @@ def _make_generation(
   agents = {
       aid: types.AgentData(
           id=aid,
-          reward_code=code,
+          objective=types.RewardCodeObjective(code=code),
           generation=generation,
           generalization_score=0.5,
           training_statistics=training_interface.TrainingStatistics.empty(),
@@ -80,11 +83,13 @@ class OffspringGeneratorTest(absltest.TestCase):
     gen1 = _make_generation(1, {"agent_1": "code_gen1"}, ["agent_1"])
     gen2 = _make_generation(2, {"agent_2": "code_gen2"}, ["agent_2"])
 
-    generator = offspring_generator.IndependentGenerator(
-        environment="cartpole",
-        llm_config=self.llm_config,
-        model_name="fake_model",
-        past_generations_to_look_at=2,
+    generator = offspring_generator.IndependentRewardCodeGenerator(
+        offspring_generator.OffspringGeneratorConfig(
+            env_name="cartpole",
+            llm_config=self.llm_config,
+            model_name="fake_model",
+            past_generations_to_look_at=2,
+        )
     )
 
     # The last generation has a single survivor, so there is one offspring.
@@ -93,7 +98,9 @@ class OffspringGeneratorTest(absltest.TestCase):
         max_new_offspring_count=1,
     )
     self.assertLen(offspring, 1)
-    self.assertEqual(offspring[0].reward_code, "return 10.0")
+    self.assertEqual(
+        offspring[0].objective, types.RewardCodeObjective(code="return 10.0")
+    )
     self.assertEqual(offspring[0].generation, 3)
 
     prompt = mock_llm.generate.call_args.kwargs["llm_input"].prompt
@@ -112,11 +119,13 @@ class OffspringGeneratorTest(absltest.TestCase):
     mock_get_backend.return_value = mock_llm
 
     gen0 = _make_generation(0, {"agent_0": "code_gen0"}, ["agent_0"])
-    generator = offspring_generator.DirectMutationGenerator(
-        environment="cartpole",
-        llm_config=self.llm_config,
-        model_name="fake_model",
-        past_generations_to_look_at=2,
+    generator = offspring_generator.DirectMutationRewardCodeGenerator(
+        offspring_generator.OffspringGeneratorConfig(
+            env_name="cartpole",
+            llm_config=self.llm_config,
+            model_name="fake_model",
+            past_generations_to_look_at=2,
+        )
     )
 
     offspring = generator.generate_offspring(
@@ -126,7 +135,9 @@ class OffspringGeneratorTest(absltest.TestCase):
     self.assertLen(offspring, 1)
     self.assertEqual(offspring[0].parent_ids, ["agent_0"])
     self.assertIsInstance(offspring[0].parent_ids, list)
-    self.assertEqual(offspring[0].reward_code, "return 99.0")
+    self.assertEqual(
+        offspring[0].objective, types.RewardCodeObjective(code="return 99.0")
+    )
 
   @mock.patch.object(llm_client, "get_backend", autospec=True)
   def test_independent_generator_creates_one_offspring_per_survivor(
@@ -140,10 +151,12 @@ class OffspringGeneratorTest(absltest.TestCase):
     gen0 = _make_generation(
         0, {"agent_0": "code_0", "agent_1": "code_1"}, ["agent_0", "agent_1"]
     )
-    generator = offspring_generator.IndependentGenerator(
-        environment="cartpole",
-        llm_config=self.llm_config,
-        model_name="fake_model",
+    generator = offspring_generator.IndependentRewardCodeGenerator(
+        offspring_generator.OffspringGeneratorConfig(
+            env_name="cartpole",
+            llm_config=self.llm_config,
+            model_name="fake_model",
+        )
     )
 
     offspring = generator.generate_offspring(
@@ -165,10 +178,12 @@ class OffspringGeneratorTest(absltest.TestCase):
     gen0 = _make_generation(
         0, {agent_id: f"code_{agent_id}" for agent_id in survivors}, survivors
     )
-    generator = offspring_generator.DirectMutationGenerator(
-        environment="cartpole",
-        llm_config=self.llm_config,
-        model_name="fake_model",
+    generator = offspring_generator.DirectMutationRewardCodeGenerator(
+        offspring_generator.OffspringGeneratorConfig(
+            env_name="cartpole",
+            llm_config=self.llm_config,
+            model_name="fake_model",
+        )
     )
 
     offspring = generator.generate_offspring(
@@ -191,11 +206,13 @@ class OffspringGeneratorTest(absltest.TestCase):
     mock_get_backend.return_value = mock_llm
 
     gen0 = _make_generation(0, {"agent_0": "forbidden_gen0"}, [])
-    generator = offspring_generator.DirectMutationGenerator(
-        environment="cartpole",
-        llm_config=self.llm_config,
-        model_name="fake_model",
-        past_generations_to_look_at=2,
+    generator = offspring_generator.DirectMutationRewardCodeGenerator(
+        offspring_generator.OffspringGeneratorConfig(
+            env_name="cartpole",
+            llm_config=self.llm_config,
+            model_name="fake_model",
+            past_generations_to_look_at=2,
+        )
     )
 
     offspring = generator.generate_offspring(
@@ -204,7 +221,9 @@ class OffspringGeneratorTest(absltest.TestCase):
     )
     self.assertLen(offspring, 1)
     self.assertEqual(offspring[0].parent_ids, [])
-    self.assertEqual(offspring[0].reward_code, "return 42.0")
+    self.assertEqual(
+        offspring[0].objective, types.RewardCodeObjective(code="return 42.0")
+    )
     prompt = mock_llm.generate.call_args.kwargs["llm_input"].prompt
     self.assertIn("forbidden_gen0", prompt)
 
@@ -214,7 +233,6 @@ class OffspringGeneratorTest(absltest.TestCase):
   ):
     planner_llm = mock.MagicMock()
     mutator_llm = mock.MagicMock()
-    initializer_llm = mock.MagicMock()
 
     def get_backend_side_effect(name, config):
       del name
@@ -222,8 +240,6 @@ class OffspringGeneratorTest(absltest.TestCase):
         return planner_llm
       if config.role.endswith(":mutator"):
         return mutator_llm
-      if config.role.endswith(":diverse_reward_initializer"):
-        return initializer_llm
       raise ValueError(f"Unexpected role: {config.role}")
 
     mock_get_backend.side_effect = get_backend_side_effect
@@ -244,19 +260,23 @@ class OffspringGeneratorTest(absltest.TestCase):
             ]
         })
     )
-    initializer_llm.generate.return_value = llm_client.LLMOutput(
-        text="```python\ndef compute_reward():\n  return 1.0\n```"
-    )
-    mutator_llm.generate.return_value = llm_client.LLMOutput(
-        text="```python\ndef compute_reward():\n  return 2.0\n```"
-    )
+    mutator_llm.generate.side_effect = [
+        llm_client.LLMOutput(
+            text="```python\ndef compute_reward():\n  return 1.0\n```"
+        ),
+        llm_client.LLMOutput(
+            text="```python\ndef compute_reward():\n  return 2.0\n```"
+        ),
+    ]
 
     gen0 = _make_generation(0, {"agent_0": "parent_code_0"}, ["agent_0"])
-    generator = offspring_generator.PlannedMutationGenerator(
-        environment="cartpole",
-        llm_config=self.llm_config,
-        model_name="fake_model",
-        past_generations_to_look_at=2,
+    generator = offspring_generator.PlannedMutationRewardCodeGenerator(
+        offspring_generator.OffspringGeneratorConfig(
+            env_name="cartpole",
+            llm_config=self.llm_config,
+            model_name="fake_model",
+            past_generations_to_look_at=2,
+        )
     )
 
     offspring = generator.generate_offspring(
@@ -267,20 +287,26 @@ class OffspringGeneratorTest(absltest.TestCase):
     self.assertLen(offspring, 2)
     self.assertEqual(offspring[0].parent_ids, [])
     self.assertEqual(
-        offspring[0].reward_code, "def compute_reward():\n  return 1.0"
+        offspring[0].objective,
+        types.RewardCodeObjective(code="def compute_reward():\n  return 1.0"),
     )
     self.assertEqual(offspring[1].parent_ids, ["agent_0"])
     self.assertEqual(
-        offspring[1].reward_code, "def compute_reward():\n  return 2.0"
+        offspring[1].objective,
+        types.RewardCodeObjective(code="def compute_reward():\n  return 2.0"),
     )
 
-    # Verify initializer received forbidden_codes from gen0
-    init_prompt = initializer_llm.generate.call_args.kwargs["llm_input"].prompt
+    # Verify parentless generation received forbidden_objectives from gen0
+    init_prompt = mutator_llm.generate.call_args_list[0].kwargs[
+        "llm_input"
+    ].prompt
     self.assertIn("parent_code_0", init_prompt)
 
     # Verify mutator received both gen0 code and the newly initialized code in
-    # forbidden_codes
-    mutate_prompt = mutator_llm.generate.call_args.kwargs["llm_input"].prompt
+    # forbidden_objectives
+    mutate_prompt = mutator_llm.generate.call_args_list[1].kwargs[
+        "llm_input"
+    ].prompt
     self.assertIn("parent_code_0", mutate_prompt)
     self.assertIn("def compute_reward():\n  return 1.0", mutate_prompt)
 
@@ -290,7 +316,6 @@ class OffspringGeneratorTest(absltest.TestCase):
   ):
     planner_llm = mock.MagicMock()
     mutator_llm = mock.MagicMock()
-    initializer_llm = mock.MagicMock()
 
     def get_backend_side_effect(name, config):
       del name
@@ -298,8 +323,6 @@ class OffspringGeneratorTest(absltest.TestCase):
         return planner_llm
       if config.role.endswith(":mutator"):
         return mutator_llm
-      if config.role.endswith(":diverse_reward_initializer"):
-        return initializer_llm
       raise ValueError(f"Unexpected role: {config.role}")
 
     mock_get_backend.side_effect = get_backend_side_effect
@@ -320,12 +343,14 @@ class OffspringGeneratorTest(absltest.TestCase):
             ]
         })
     )
-    initializer_llm.generate.return_value = llm_client.LLMOutput(
-        text="```python\ndef compute_reward():\n  return 10.0\n```"
-    )
-    mutator_llm.generate.return_value = llm_client.LLMOutput(
-        text="```python\ndef compute_reward():\n  return 20.0\n```"
-    )
+    mutator_llm.generate.side_effect = [
+        llm_client.LLMOutput(
+            text="```python\ndef compute_reward():\n  return 10.0\n```"
+        ),
+        llm_client.LLMOutput(
+            text="```python\ndef compute_reward():\n  return 20.0\n```"
+        ),
+    ]
 
     gen0 = _make_generation(
         0, {"agent_from_gen0": "code_gen0"}, ["agent_from_gen0"]
@@ -334,11 +359,13 @@ class OffspringGeneratorTest(absltest.TestCase):
         1, {"agent_from_gen1": "code_gen1"}, ["agent_from_gen1"]
     )
 
-    generator = offspring_generator.PlannedMutationGenerator(
-        environment="cartpole",
-        llm_config=self.llm_config,
-        model_name="fake_model",
-        past_generations_to_look_at=2,
+    generator = offspring_generator.PlannedMutationRewardCodeGenerator(
+        offspring_generator.OffspringGeneratorConfig(
+            env_name="cartpole",
+            llm_config=self.llm_config,
+            model_name="fake_model",
+            past_generations_to_look_at=2,
+        )
     )
 
     offspring = generator.generate_offspring(
@@ -350,12 +377,14 @@ class OffspringGeneratorTest(absltest.TestCase):
     # First returned agent is the one whose unknown parent was dropped to []
     self.assertEqual(offspring[0].parent_ids, [])
     self.assertEqual(
-        offspring[0].reward_code, "def compute_reward():\n  return 10.0"
+        offspring[0].objective,
+        types.RewardCodeObjective(code="def compute_reward():\n  return 10.0"),
     )
     # Second returned agent kept the valid parent from gen0
     self.assertEqual(offspring[1].parent_ids, ["agent_from_gen0"])
     self.assertEqual(
-        offspring[1].reward_code, "def compute_reward():\n  return 20.0"
+        offspring[1].objective,
+        types.RewardCodeObjective(code="def compute_reward():\n  return 20.0"),
     )
 
   @mock.patch.object(llm_client, "get_backend", autospec=True)
@@ -378,18 +407,28 @@ class OffspringGeneratorTest(absltest.TestCase):
         {"agent_0": "code_0", "agent_2": "code_2", "agent_3": "code_3"},
         ["agent_0"],
     )
-    generator = offspring_generator.IndependentGenerator(
-        environment="cartpole",
-        llm_config=self.llm_config,
-        model_name="fake_model",
-        past_generations_to_look_at=3,
+    generator = offspring_generator.IndependentRewardCodeGenerator(
+        offspring_generator.OffspringGeneratorConfig(
+            env_name="cartpole",
+            llm_config=self.llm_config,
+            model_name="fake_model",
+            past_generations_to_look_at=3,
+        )
     )
 
-    forbidden = generator._last_n_generations_reward_codes(
+    forbidden = generator._last_n_generations_objectives(
         [gen0, gen1, gen2], 3
     )
     self.assertLen(forbidden, 4)
-    self.assertCountEqual(forbidden, ["code_0", "code_1", "code_2", "code_3"])
+    self.assertCountEqual(
+        forbidden,
+        [
+            types.RewardCodeObjective(code="code_0"),
+            types.RewardCodeObjective(code="code_1"),
+            types.RewardCodeObjective(code="code_2"),
+            types.RewardCodeObjective(code="code_3"),
+        ],
+    )
 
   @mock.patch.object(llm_client, "get_backend", autospec=True)
   def test_planned_mutation_generator_empty_plan_requests_stop(
@@ -416,10 +455,12 @@ class OffspringGeneratorTest(absltest.TestCase):
         text="```python\ndef compute_reward():\n  return 1.0\n```"
     )
     gen0 = _make_generation(0, {"agent_0": "parent_code_0"}, ["agent_0"])
-    generator = offspring_generator.PlannedMutationGenerator(
-        environment="cartpole",
-        llm_config=self.llm_config,
-        model_name="fake_model",
+    generator = offspring_generator.PlannedMutationRewardCodeGenerator(
+        offspring_generator.OffspringGeneratorConfig(
+            env_name="cartpole",
+            llm_config=self.llm_config,
+            model_name="fake_model",
+        )
     )
     self.assertFalse(generator.stop_requested)
 
@@ -440,10 +481,12 @@ class OffspringGeneratorTest(absltest.TestCase):
     planner_llm = mock.MagicMock()
     mock_get_backend.return_value = planner_llm
     gen0 = _make_generation(0, {"agent_0": "parent_code_0"}, ["agent_0"])
-    generator = offspring_generator.PlannedMutationGenerator(
-        environment="cartpole",
-        llm_config=self.llm_config,
-        model_name="fake_model",
+    generator = offspring_generator.PlannedMutationRewardCodeGenerator(
+        offspring_generator.OffspringGeneratorConfig(
+            env_name="cartpole",
+            llm_config=self.llm_config,
+            model_name="fake_model",
+        )
     )
 
     offspring = generator.generate_offspring([gen0], 0)
@@ -451,6 +494,34 @@ class OffspringGeneratorTest(absltest.TestCase):
     self.assertEmpty(offspring)
     self.assertFalse(generator.stop_requested)
     planner_llm.generate.assert_not_called()
+
+  def test_reward_code_generators_reject_incompatible_objective_kind(self):
+
+  def test_mutator_and_planner_interfaces(self):
+    self.assertFalse(
+        issubclass(
+            population_initializer.SameRewardCodeInitializer,
+            mutator.NeedsMutator,
+        )
+    )
+    self.assertTrue(
+        issubclass(
+            population_initializer.DiverseRewardCodeInitializer,
+            mutator.NeedsMutator,
+        )
+    )
+    self.assertFalse(
+        issubclass(
+            offspring_generator.DirectMutationRewardCodeGenerator,
+            offspring_planner.NeedsPlanner,
+        )
+    )
+    self.assertTrue(
+        issubclass(
+            offspring_generator.PlannedMutationRewardCodeGenerator,
+            (mutator.NeedsMutator, offspring_planner.NeedsPlanner),
+        )
+    )
 
 
 if __name__ == "__main__":

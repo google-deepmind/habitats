@@ -69,23 +69,47 @@ class EvolutionAlgorithm:
 
     self.api_key = api_key
 
+    if config.population_initializer_config is not None:
+      pi_cfg = dataclasses.replace(
+          config.population_initializer_config,
+          llm_config=self.llm_config,
+          env_name=config.training_config.environment,
+          objective_kind=config.objective_kind,
+          llm_backend=config.llm_backend,
+          model_name=config.llm_model,
+      )
+    else:
+      pi_cfg = population_initializer.PopulationInitializerConfig(
+          env_name=config.training_config.environment,
+          model_name=config.llm_model,
+          llm_config=self.llm_config,
+          llm_backend=config.llm_backend,
+          objective_kind=config.objective_kind,
+      )
     self.population_initializer = population_initializer.get(
         config.population_initializer
-    )(
-        population_initializer.PopulationInitializerConfig(
-            env_name=config.training_config.environment,
-            model_name=config.llm_model,
-            llm_config=self.llm_config,
-            llm_backend=config.llm_backend,
-        )
-    )
-    self.offspring_generator = og.get(config.offspring_generator)(
-        environment=config.training_config.environment,
-        llm_config=self.llm_config,
-        model_name=config.llm_model,
-        llm_backend=config.llm_backend,
-        past_generations_to_look_at=config.past_generations_to_look_at,
-    )
+    )(pi_cfg)
+
+    if config.offspring_generator_config is not None:
+      og_cfg = dataclasses.replace(
+          config.offspring_generator_config,
+          llm_config=self.llm_config,
+          env_name=config.training_config.environment,
+          model_name=config.llm_model,
+          llm_backend=config.llm_backend,
+          objective_kind=config.objective_kind,
+      )
+    else:
+      og_cfg = og.OffspringGeneratorConfig(
+          env_name=config.training_config.environment,
+          llm_config=self.llm_config,
+          model_name=config.llm_model,
+          llm_backend=config.llm_backend,
+          past_generations_to_look_at=config.past_generations_to_look_at,
+          objective_kind=config.objective_kind,
+      )
+
+    self.offspring_generator = og.get(config.offspring_generator)(og_cfg)
 
     # Initialize training pool: use provided pool or fallback to local
     # in-process worker
@@ -293,7 +317,8 @@ class EvolutionAlgorithm:
     )
 
   def _validate_config(self) -> None:
-    """Validates that the training interface and environment factory are compatible."""
+    """Validates objective compatibility and environment compatibility."""
+    self.config.validate()
     interface = training_interface_registry.get(
         self.config.training_config.training_interface
     )(self.config.training_config.training_interface_config)
@@ -391,19 +416,19 @@ class EvolutionAlgorithm:
     return agent_id
 
   def initialize_population(self) -> dict[str, types.AgentData]:
-    """Initializes the population with diverse reward functions."""
+    """Initializes the population with objectives."""
     logging.info("Initializing population...")
     agents = {}
     self.save_state("Initializing population...")
-    reward_codes = self.population_initializer.init_population(
+    objectives = self.population_initializer.init_population(
         self.config.initial_population_size
     )
-    for reward_code in reward_codes:
+    for objective in objectives:
       agent_id = self.generate_agent_id()
       agents[agent_id] = types.AgentData(
           id=agent_id,
           generation=0,
-          reward_code=reward_code,
+          objective=objective,
           training_statistics=training_interface.TrainingStatistics.empty(),
           generalization_score=0,
           parent_ids=[],

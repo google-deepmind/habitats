@@ -162,7 +162,8 @@ class TrainingWorker:
     policy = policy_registry.create(
         self._training_config.policy, self._model_config
     )
-    env_factory = self._make_reward_env_factory(agent.reward_code)
+    reward_objective = types.require_objective(agent, types.RewardCodeObjective)
+    env_factory = self._make_reward_env_factory(reward_objective.code)
     try:
       return interface.train(env_factory, policy).statistics()
     except _AGENT_ERRORS as e:
@@ -192,7 +193,10 @@ class TrainingWorker:
       logging.info("Loading policy from %s", policy_agent.path)
       policy.load(policy_agent.path)
 
-    env_factory = self._make_reward_env_factory(reward_agent.reward_code)
+    reward_objective = types.require_objective(
+        reward_agent, types.RewardCodeObjective
+    )
+    env_factory = self._make_reward_env_factory(reward_objective.code)
     return interface.evaluate(env_factory, policy, policy_agent is None)
 
 
