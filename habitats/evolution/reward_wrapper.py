@@ -16,8 +16,8 @@
 """Wrapper to apply evolved reward functions to environments."""
 
 from collections.abc import Callable
-# These imports are needed as it is used in the evolved reward functions.
-import math  # pylint: disable=unused-import
+# Exposed to evolved reward functions compiled in `EvolvedRewardWrapper`.
+import math
 from typing import Any
 
 from absl import logging
@@ -204,21 +204,31 @@ class EvolvedRewardWrapper(dm_env.Environment, brax_env.BraxEnv):
     self.reward_fn_code = reward_fn_code
     self.ignore_base_termination = ignore_base_termination
 
-    # Compile the code and extract the compute_reward function
-    local_vars = {}
+    # Compile in a single isolated namespace so module-level helpers, constants,
+    # classes, and imports remain visible inside `compute_reward` without
+    # exposing or mutating this module's globals.
+    namespace: dict[str, Any] = {
+        '__builtins__': __builtins__,
+        'math': math,
+        'jax': jax,
+        'jnp': jnp,
+        'np': np,
+    }
     try:
-      exec(reward_fn_code, globals(), local_vars)  # pylint: disable=exec-used
+      exec(reward_fn_code, namespace)  # pylint: disable=exec-used
     except Exception as e:
       raise RewardCompilationError(
           f'Failed to compile reward code: {e}\nCode:\n{reward_fn_code}'
       ) from e
 
-    if 'compute_reward' not in local_vars:
+    if 'compute_reward' not in namespace or not callable(
+        namespace['compute_reward']
+    ):
       raise RewardCompilationError(
           "Reward code must define 'compute_reward' function."
       )
 
-    self.reward_fn = local_vars['compute_reward']
+    self.reward_fn = namespace['compute_reward']
     self.current_state = None
 
   def __getattr__(self, name: str) -> Any:
