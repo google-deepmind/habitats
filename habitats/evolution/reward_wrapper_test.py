@@ -406,6 +406,81 @@ def compute_reward(env, state, action, next_state, done, info):
     with self.assertRaises(NotImplementedError):
       wrapped.to_brax_env()
 
+  def test_top_level_helpers_constants_classes_and_imports_resolve(self):
+    """Verifies module-level symbols defined in reward code are visible inside compute_reward."""
+    reward_code = """
+import functools
+
+WEIGHT = 2.5
+
+class _Offset:
+  bias = 1.0
+
+def _scale(x):
+  return x * WEIGHT + _Offset.bias
+
+def compute_reward(env, state, action, next_state, done, info):
+  add_one = functools.partial(lambda a, b: a + b, 1.0)
+  return float(add_one(_scale(next_state[0]))), False
+"""
+    wrapped = reward_wrapper.EvolvedRewardWrapper(DummyDmEnv(), reward_code)
+    wrapped.reset()
+    ts = wrapped.step(0.0)
+    # next_state[0] == 1.0 -> _scale(1.0) == 3.5 -> add_one(3.5) == 4.5
+    self.assertAlmostEqual(ts.reward, 4.5)
+
+  def test_top_level_helper_works_under_brax_jit(self):
+    """Verifies top-level helpers in evolved reward code trace and JIT-compile on Brax."""
+    reward_code = """
+SCALE = 3.0
+
+def _progress(prev_obs, next_obs):
+  return jnp.sum(next_obs - prev_obs) * SCALE
+
+def compute_reward(env, state, action, next_state, done, info):
+  return _progress(state, next_state), jnp.array(False)
+"""
+    wrapped = reward_wrapper.EvolvedRewardWrapper(DummyBraxDmEnv(), reward_code)
+    brax_wrapped = wrapped.to_brax_env()
+    state = brax_wrapped.reset(jax.random.PRNGKey(0))
+    next_state = jax.jit(brax_wrapped.step)(
+        state, jnp.zeros(2, dtype=jnp.float32)
+    )
+    # DummyBraxEnv adds 0.5 to each of 4 dims -> sum = 2.0 -> * 3.0 = 6.0.
+    self.assertAlmostEqual(float(next_state.reward), 6.0, places=5)
+
+  def test_reward_namespace_isolated_from_module_and_other_instances(self):
+    """Verifies evolved reward code cannot mutate reward_wrapper globals or leak across instances."""
+    orig_non_finite = reward_wrapper._NON_FINITE_REWARD
+    mutating_code = """
+global _NON_FINITE_REWARD
+_NON_FINITE_REWARD = 999.0
+EvolvedRewardWrapper = None
+SHARED_SECRET = 123.0
+
+def compute_reward(env, state, action, next_state, done, info):
+  return SHARED_SECRET, False
+"""
+    w1 = reward_wrapper.EvolvedRewardWrapper(DummyDmEnv(), mutating_code)
+    w1.reset()
+    self.assertAlmostEqual(w1.step(0.0).reward, 123.0)
+    self.assertEqual(reward_wrapper._NON_FINITE_REWARD, orig_non_finite)
+    self.assertIsNotNone(reward_wrapper.EvolvedRewardWrapper)
+    self.assertFalse(hasattr(reward_wrapper, "SHARED_SECRET"))
+
+    reader_code = """
+def compute_reward(env, state, action, next_state, done, info):
+  return SHARED_SECRET, False
+"""
+    w2 = reward_wrapper.EvolvedRewardWrapper(DummyDmEnv(), reader_code)
+    with self.assertRaises(NameError):
+      w2.reward_fn(DummyDmEnv(), None, 0.0, None, False, {})
+
+  def test_non_callable_compute_reward_raises_compilation_error(self):
+    """Verifies RewardCompilationError when compute_reward is not callable."""
+    with self.assertRaises(reward_wrapper.RewardCompilationError):
+      reward_wrapper.EvolvedRewardWrapper(DummyDmEnv(), "compute_reward = 42")
+
 
 class BraxEvolvedRewardWrapperTest(absltest.TestCase):
   """Tests for BraxEvolvedRewardWrapper interacting with Brax environment."""
